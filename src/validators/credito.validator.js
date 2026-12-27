@@ -261,7 +261,29 @@ export function validarMotivoCancelacionCredito(payload) {
     throw domainError("motivo no puede exceder 500 caracteres.");
   }
 
-  return Object.freeze({ motivo });
+  if (body.reembolsar !== undefined && typeof body.reembolsar !== "boolean") {
+    throw domainError("reembolsar debe ser verdadero o falso.");
+  }
+
+  // Solo se usa si se devuelve lo pagado; por defecto, el mismo método.
+  const metodo =
+    String(body.reembolso?.metodo || "").trim().toUpperCase() || null;
+  const referencia_externa =
+    String(body.reembolso?.referencia_externa || "").trim() || null;
+
+  if (metodo && !/^[A-Z_]{3,30}$/.test(metodo)) {
+    throw domainError("El método de reembolso no es válido.");
+  }
+
+  if (referencia_externa && referencia_externa.length > 150) {
+    throw domainError("La referencia no puede exceder 150 caracteres.");
+  }
+
+  return Object.freeze({
+    motivo,
+    reembolsar: body.reembolsar === true,
+    reembolso: Object.freeze({ metodo, referencia_externa }),
+  });
 }
 
 export function validarFechaProcesamientoCredito(value) {
