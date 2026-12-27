@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requireRole } from "../middleware/seguridad.js";
+import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 import {
   deleteDireccion,
   getCredito,
@@ -24,12 +24,12 @@ router.use(useInternalDb, requireAuth);
 
 router.patch(
   "/admin/pedidos/:id/costo-envio",
-  requireRole("ADMIN", "EMPLEADO"),
+  requirePermission("ventas.pedidos.update"),
   patchCostoEnvioAdmin,
 );
 router.post(
   "/admin/pedidos/:id/confirmar-pago",
-  requireRole("ADMIN", "EMPLEADO"),
+  requirePermission("ventas.pedidos.update"),
   postConfirmarPagoAdmin,
 );
 

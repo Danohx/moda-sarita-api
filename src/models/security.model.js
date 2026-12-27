@@ -40,6 +40,71 @@ function isAdminRoleName(nombre) {
   );
 }
 
+// La API reconoce estos roles por su nombre: no se renombran ni se desactivan.
+const ROLES_SISTEMA = [
+  "ADMIN",
+  "ADMINISTRADOR",
+  "SUPERADMIN",
+  "EMPLEADO",
+  "CLIENTE_WEB",
+];
+
+// Sin estos permisos nadie podría volver a administrar los accesos.
+const PERMISOS_ESENCIALES_ADMIN = [
+  "panel.admin.access",
+  "seguridad.empleados.view",
+  "seguridad.empleados.manage",
+  "seguridad.roles.view",
+  "seguridad.roles.manage",
+  "seguridad.permisos.view",
+  "seguridad.permisos.manage",
+];
+
+function esRolSistema(nombre) {
+  return ROLES_SISTEMA.includes(normalizeRoleName(nombre));
+}
+
+// Nadie concede un permiso que no tiene; así no puede ampliar su propio acceso.
+function validarConcesion(
+  actor,
+  permisosNuevos,
+  mensaje = "No puedes conceder permisos que tú no tienes.",
+) {
+  if (isAdminRoleName(actor?.rol)) return;
+
+  const propios = new Set(actor?.permisos || []);
+  const faltantes = permisosNuevos.filter((p) => !propios.has(p));
+
+  if (faltantes.length > 0) {
+    throw appError(
+      mensaje,
+      "PERMISOS_NO_CONCEDIBLES",
+      403,
+      { faltantes },
+    );
+  }
+}
+
+// Solo un administrador gestiona cuentas administrativas, y nadie gestiona una
+// cuenta con permisos que él no tiene: podría crearla o quedarse con ella.
+async function validarGestionDeRol(client, actor, { id, nombre }) {
+  if (isAdminRoleName(actor?.rol)) return;
+
+  if (isAdminRoleName(nombre)) {
+    throw appError(
+      "Solo un administrador puede gestionar cuentas administrativas.",
+      "SOLO_ADMIN",
+      403,
+    );
+  }
+
+  validarConcesion(
+    actor,
+    await obtenerPermisosRol(client, id),
+    "No puedes gestionar cuentas con permisos que tú no tienes.",
+  );
+}
+
 async function insertarAuditLog(
   client,
   { modulo, accion, descripcion, usuarioId = null, metadata = {} },
@@ -80,7 +145,13 @@ async function obtenerEmpleadoAdminPorId(client, empleadoId) {
   return rows[0] || null;
 }
 
+// El turno dura hasta el final de la transacción: sin él, dos administradores que
+// se desactivan entre sí a la vez se contarían mutuamente como activos.
 async function contarAdminsActivosExcluyendo(client, empleadoId) {
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('seguridad.administradores', 0))",
+  );
+
   const { rows } = await client.query(
     `
     SELECT COUNT(*)::integer AS total
@@ -105,9 +176,9 @@ export async function guardarSecreto2FA(db, { email, secret }) {
   const { rows } = await db.query(
     `
     UPDATE seguridad.usuarios
-    SET tfa_secret = $1,
-        tfa_enabled = false
+    SET tfa_secret = $1
     WHERE email = $2
+      AND COALESCE(tfa_enabled, false) = false
     RETURNING id, email
     `,
     [secret, cleanEmail],
@@ -145,6 +216,43 @@ export async function habilitar2FAUsuario(db, { email }) {
   );
 
   return rows[0] || null;
+}
+
+export async function obtenerCredenciales2FA(db, usuarioId) {
+  const { rows } = await db.query(
+    `
+    SELECT id, email, password_hash, tfa_secret, tfa_enabled
+    FROM seguridad.usuarios
+    WHERE id = $1
+    `,
+    [usuarioId],
+  );
+
+  return rows[0] || null;
+}
+
+export async function deshabilitar2FAUsuario(db, usuarioId) {
+  const client = await db.connect();
+
+  try {
+    await client.query("BEGIN");
+    await setAuditUser(client, usuarioId);
+    await client.query(
+      `
+      UPDATE seguridad.usuarios
+      SET tfa_enabled = false,
+          tfa_secret = NULL
+      WHERE id = $1
+      `,
+      [usuarioId],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 // ========================= ROLES =========================
@@ -187,8 +295,10 @@ export async function listarRolesConPermisos(db) {
 
 export async function crearRol(
   db,
-  { nombre, descripcion = null, permisos = [], usuarioId = null },
+  { nombre, descripcion = null, permisos = [], usuarioId = null, actor },
 ) {
+  validarConcesion(actor, uniquePermissions(permisos));
+
   const client = await db.connect();
 
   try {
@@ -197,6 +307,14 @@ export async function crearRol(
 
     const nombreRol = normalizeRoleName(nombre);
     const permisosUnicos = uniquePermissions(permisos);
+
+    if (isAdminRoleName(nombreRol)) {
+      throw appError(
+        "Ese nombre está reservado para el sistema.",
+        "ROL_PROTEGIDO",
+        409,
+      );
+    }
 
     const { rows } = await client.query(
       `
@@ -280,6 +398,29 @@ export async function actualizarRol(
 
     const nombreRol = normalizeRoleName(nombre);
 
+    const { rows: actuales } = await client.query(
+      `SELECT nombre FROM seguridad.roles_sistema WHERE id = $1`,
+      [rolId],
+    );
+    const nombreActual = normalizeRoleName(actuales[0]?.nombre);
+
+    if (nombreRol !== nombreActual) {
+      if (esRolSistema(nombreActual)) {
+        throw appError(
+          "No se puede renombrar un rol del sistema.",
+          "ROL_PROTEGIDO",
+          409,
+        );
+      }
+      if (isAdminRoleName(nombreRol)) {
+        throw appError(
+          "Ese nombre está reservado para el sistema.",
+          "ROL_PROTEGIDO",
+          409,
+        );
+      }
+    }
+
     const { rows } = await client.query(
       `
       UPDATE seguridad.roles_sistema
@@ -339,7 +480,7 @@ export async function obtenerPermisosRol(db, rolId) {
 export async function asignarPermisosRol(
   db,
   rolId,
-  { permisos = [], usuarioId = null },
+  { permisos = [], usuarioId = null, actor },
 ) {
   const client = await db.connect();
 
@@ -362,6 +503,28 @@ export async function asignarPermisosRol(
       const error = new Error("Rol no encontrado.");
       error.code = "ROL_NO_ENCONTRADO";
       throw error;
+    }
+
+    const permisosActuales = new Set(await obtenerPermisosRol(client, rolId));
+    validarConcesion(
+      actor,
+      permisosUnicos.filter((p) => !permisosActuales.has(p)),
+    );
+
+    if (isAdminRoleName(rolRows[0].nombre)) {
+      await validarGestionDeRol(client, actor, rolRows[0]);
+
+      const faltantes = PERMISOS_ESENCIALES_ADMIN.filter(
+        (p) => !permisosUnicos.includes(p),
+      );
+      if (faltantes.length > 0) {
+        throw appError(
+          "El rol administrador debe conservar los permisos de acceso y seguridad.",
+          "PERMISOS_ESENCIALES",
+          409,
+          { faltantes },
+        );
+      }
     }
 
     if (permisosUnicos.length > 0) {
@@ -454,16 +617,8 @@ export async function cambiarEstadoRol(
       throw error;
     }
 
-    const rol = rolRows[0];
-    const nombreRol = String(rol.nombre || "")
-      .trim()
-      .toUpperCase();
-
-    if (
-      !activo &&
-      ["ADMINISTRADOR", "ADMIN", "SUPERADMIN"].includes(nombreRol)
-    ) {
-      const error = new Error("No se puede desactivar un rol administrativo.");
+    if (!activo && esRolSistema(rolRows[0].nombre)) {
+      const error = new Error("No se puede desactivar un rol del sistema.");
       error.code = "ROL_PROTEGIDO";
       throw error;
     }
@@ -573,6 +728,7 @@ export async function crearEmpleado(
     rol_id,
     password_temporal,
     usuarioId = null,
+    actor,
   },
 ) {
   const client = await db.connect();
@@ -599,6 +755,8 @@ export async function crearEmpleado(
     if (!rolRows[0].activo) {
       throw appError("No se puede asignar un rol inactivo.", "ROL_INACTIVO");
     }
+
+    await validarGestionDeRol(client, actor, rolRows[0]);
 
     const { rows: duplicadoRows } = await client.query(
       `
@@ -678,6 +836,7 @@ export async function actualizarEmpleado(
     email,
     rol_id,
     usuarioId = null,
+    actor,
   },
 ) {
   const client = await db.connect();
@@ -691,6 +850,11 @@ export async function actualizarEmpleado(
     if (!empleadoAntes) {
       throw appError("Empleado no encontrado.", "EMPLEADO_NO_ENCONTRADO", 404);
     }
+
+    await validarGestionDeRol(client, actor, {
+      id: empleadoAntes.rol_id,
+      nombre: empleadoAntes.rol_nombre,
+    });
 
     const updates = [];
     const values = [];
@@ -765,6 +929,17 @@ export async function actualizarEmpleado(
       }
 
       cambioRol = Number(rol_id) !== Number(empleadoAntes.rol_id);
+
+      if (cambioRol) {
+        if (!isAdminRoleName(actor?.rol) && actor?.id === empleadoId) {
+          throw appError(
+            "No puedes cambiar tu propio rol.",
+            "ROL_PROPIO",
+            403,
+          );
+        }
+        await validarGestionDeRol(client, actor, nuevoRol);
+      }
 
       const eraAdmin = isAdminRoleName(empleadoAntes.rol_nombre);
       const seguiraAdmin = isAdminRoleName(nuevoRol.nombre);
@@ -853,7 +1028,7 @@ export async function actualizarEmpleado(
 export async function cambiarEstadoEmpleado(
   db,
   empleadoId,
-  { activo, usuarioId = null },
+  { activo, usuarioId = null, actor },
 ) {
   const client = await db.connect();
 
@@ -866,6 +1041,11 @@ export async function cambiarEstadoEmpleado(
     if (!empleado) {
       throw appError("Empleado no encontrado.", "EMPLEADO_NO_ENCONTRADO", 404);
     }
+
+    await validarGestionDeRol(client, actor, {
+      id: empleado.rol_id,
+      nombre: empleado.rol_nombre,
+    });
 
     if (!activo && usuarioId && String(usuarioId) === String(empleadoId)) {
       throw appError(

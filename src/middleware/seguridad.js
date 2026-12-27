@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import speakeasy from "speakeasy";
+import { leerTokenAcceso } from "../services/cookiesSesion.service.js";
 
 export function hashToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
@@ -39,9 +40,31 @@ export function verifyRefreshToken(token) {
   return jwt.verify(token, process.env.REFRESH_SECRET);
 }
 
-export function generateTempToken({ userId, correo }) {
+// El identificador del enlace (jti) será el id de la sesión que abra. Como ese id
+// es único en user_sessions, el enlace no puede usarse dos veces.
+export function generateMagicToken({ userId, correo }) {
   return jwt.sign(
-    { sub: userId, correo, tfa_pending: true },
+    { sub: userId, correo, uso: "enlace_magico" },
+    process.env.JWT_SECRET,
+    { expiresIn: "5m", jwtid: crypto.randomUUID() },
+  );
+}
+
+export function verifyMagicToken(token) {
+  const decoded = jwt.verify(token, process.env.JWT_SECRET);
+  if (decoded.uso !== "enlace_magico" || !decoded.jti)
+    throw new Error("Token no válido para enlace mágico");
+  return decoded;
+}
+
+// sid reserva el id de la sesión: el token temporal también es de un solo uso.
+export function generateTempToken({
+  userId,
+  correo,
+  sid = crypto.randomUUID(),
+}) {
+  return jwt.sign(
+    { sub: userId, correo, sid, tfa_pending: true },
     process.env.JWT_SECRET,
     { expiresIn: "5m" },
   );
@@ -67,6 +90,19 @@ export function verify2FAToken(secret, token) {
   });
 }
 
+export function cabecerasSeguridad(_req, res, next) {
+  res.set({
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    // Con "no-referrer" los formularios servidos por la API llegarían con
+    // "Origin: null" y CORS los rechazaría.
+    "Referrer-Policy": "same-origin",
+  });
+  if (process.env.NODE_ENV === "production")
+    res.set("Strict-Transport-Security", "max-age=31536000");
+  next();
+}
+
 export async function requireAuth(req, res, next) {
   if (!req.db)
     return res
@@ -75,14 +111,17 @@ export async function requireAuth(req, res, next) {
 
   try {
     const token =
-      req.cookies?.access_token ||
       (req.headers.authorization?.startsWith("Bearer ")
         ? req.headers.authorization.slice(7)
-        : null);
+        : null) || leerTokenAcceso(req);
 
     if (!token) return res.status(401).json({ message: "No autenticado" });
 
     const payload = jwt.verify(token, process.env.JWT_SECRET);
+
+    // Acredita solo la contraseña: vale para enviar el código, no para entrar.
+    if (payload.tfa_pending)
+      return res.status(401).json({ message: "Falta verificar el código 2FA" });
 
     const userId = payload.sub;
     const sid = payload.sid;
@@ -146,9 +185,9 @@ export async function requireAuth(req, res, next) {
 
     return next();
   } catch (err) {
-    return res
-      .status(401)
-      .json({ message: "No autenticado", detail: err?.message });
+    if (!(err instanceof jwt.JsonWebTokenError))
+      console.error("requireAuth error:", err);
+    return res.status(401).json({ message: "No autenticado" });
   }
 }
 

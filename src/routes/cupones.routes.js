@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { useInternalDb, usePublicDb } from "../middleware/dbContext.js";
-import { requireAuth, requireRole } from "../middleware/seguridad.js";
+import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 import {
   getCupones,
   postCupon,
@@ -16,22 +16,28 @@ router.get(
   "/",
   useInternalDb,
   requireAuth,
-  requireRole("ADMIN", "EMPLEADO"),
+  requirePermission("marketing.cupones.read"),
   getCupones,
 );
-router.post("/", useInternalDb, requireAuth, requireRole("ADMIN"), postCupon);
+router.post(
+  "/",
+  useInternalDb,
+  requireAuth,
+  requirePermission("marketing.cupones.create"),
+  postCupon,
+);
 router.patch(
   "/:id",
   useInternalDb,
   requireAuth,
-  requireRole("ADMIN"),
+  requirePermission("marketing.cupones.update"),
   patchCupon,
 );
 router.patch(
   "/:id/status",
   useInternalDb,
   requireAuth,
-  requireRole("ADMIN"),
+  requirePermission("marketing.cupones.deactivate"),
   patchCuponStatus,
 );
 

@@ -2,7 +2,7 @@ import { Router } from "express";
 import { body, header, param, query, validationResult } from "express-validator";
 import rateLimit from "express-rate-limit";
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requireRole } from "../middleware/seguridad.js";
+import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 import { postPedidoWeb, postConfirmarPedidoWeb, postCancelarPedidoWeb, postValidarCuponCheckout, getOpcionesCreditoWeb } from "../controllers/checkout.controller.js";
 
 const router = Router();
@@ -67,7 +67,7 @@ router.post(
 
 router.post(
   "/pedidos/:id/confirmar",
-  requireRole("ADMIN", "EMPLEADO"),
+  requirePermission("ventas.pedidos.update"),
 
   param("id").isUUID(),
 
@@ -82,7 +82,7 @@ router.post(
 
 router.post(
   "/pedidos/:id/cancelar",
-  requireRole("ADMIN", "EMPLEADO"),
+  requirePermission("ventas.pedidos.cancel"),
 
   param("id").isUUID(),
 

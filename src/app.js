@@ -1,7 +1,10 @@
 ﻿import express from "express";
 import cors from "cors";
+import cookieParser from "cookie-parser";
 
 // RUTAS
+import { origenPermitido } from "./config/origenes.js";
+import { cabecerasSeguridad } from "./middleware/seguridad.js";
 import authRoutes from "./routes/auth.routes.js";
 import securityRoutes from "./routes/security.routes.js";
 import suscripcionRoutes from "./routes/suscripcion.routes.js";
@@ -40,25 +43,17 @@ const app = express();
 
 app.set("trust proxy", 1);
 
-const whitelist = [
-  "http://localhost:3000",
-  "https://moda-sarita-api.vercel.app",
-  "http://localhost:5173",
-  "http://localhost:5174",
-  "http://localhost:4173", // preview admin
-  "https://moda-sarita.com",
-  "https://www.moda-sarita.com",
-  "https://moda-sarita-admin.pages.dev",
-];
-
+app.disable("x-powered-by");
+app.use(cabecerasSeguridad);
 app.use(express.json());
+app.use(cookieParser());
 
 app.use(
   cors({
     origin: function (origin, callback) {
       if (!origin) return callback(null, true);
 
-      if (whitelist.includes(origin)) {
+      if (origenPermitido(origin)) {
         callback(null, true);
       } else {
         callback(new Error("Bloqueado por CORS: Tu origen no tiene permiso."));

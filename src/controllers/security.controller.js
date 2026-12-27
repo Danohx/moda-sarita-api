@@ -1,3 +1,4 @@
+import bcrypt from "bcryptjs";
 import {
   verify2FAToken,
   generate2FASecret as generateSecretLib,
@@ -7,6 +8,8 @@ import {
   guardarSecreto2FA,
   obtenerSecreto2FA,
   habilitar2FAUsuario,
+  obtenerCredenciales2FA,
+  deshabilitar2FAUsuario,
   listarRoles,
   listarRolesConPermisos,
   crearRol,
@@ -24,9 +27,23 @@ import {
   revocarOtrasSesionesUsuario,
   obtenerEstadoSeguridadUsuario,
 } from "../models/security.model.js";
+import { descartarIntento, reservarIntento } from "../models/acceso.model.js";
 
 const passwordRegex =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.#_-])[A-Za-z\d@$!%*?&.#_-]{8,}$/;
+
+// Errores de regla de negocio: el modelo indica el estado HTTP y el código.
+function responderErrorDeRegla(res, err) {
+  if (!err.status) return false;
+
+  res.status(err.status).json({
+    ok: false,
+    code: err.code,
+    mensaje: err.message,
+    faltantes: err.faltantes,
+  });
+  return true;
+}
 
 // ========================= 2FA =========================
 
@@ -49,9 +66,10 @@ export const setup2FA = async (req, res) => {
     });
 
     if (!user) {
-      return res.status(404).json({
+      return res.status(409).json({
         ok: false,
-        mensaje: "Usuario no encontrado.",
+        code: "2FA_ACTIVO",
+        mensaje: "El 2FA ya está activo. Desactívalo antes de configurarlo de nuevo.",
       });
     }
 
@@ -64,7 +82,6 @@ export const setup2FA = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error al guardar secreto 2FA.",
-      detail: err.message,
     });
   }
 };
@@ -126,7 +143,55 @@ export const enable2FA = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error al procesar 2FA.",
-      detail: err.message,
+    });
+  }
+};
+
+export const disable2FA = async (req, res) => {
+  const { contrasena, token } = req.body;
+
+  try {
+    const user = await obtenerCredenciales2FA(req.db, req.user.id);
+
+    if (!user?.tfa_enabled) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: "El 2FA no está activo.",
+      });
+    }
+
+    const origen = { correo: user.email, ip: req.ip, usuarioId: user.id };
+
+    const intento = await reservarIntento(req.db, "codigo_2fa_fallido", origen);
+    if (!intento) {
+      return res.status(429).json({
+        ok: false,
+        code: "DEMASIADOS_INTENTOS",
+        mensaje: "Demasiados intentos. Espera unos minutos.",
+      });
+    }
+
+    const valido =
+      (await bcrypt.compare(contrasena, user.password_hash)) &&
+      verify2FAToken(user.tfa_secret, token);
+
+    // 400 y no 401: la sesión es válida y el front no debe intentar renovarla.
+    if (!valido) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: "La contraseña o el código no son correctos.",
+      });
+    }
+
+    await descartarIntento(req.db, intento);
+    await deshabilitar2FAUsuario(req.db, user.id);
+
+    return res.json({ ok: true, mensaje: "2FA desactivado." });
+  } catch (err) {
+    console.error("disable2FA error:", err);
+    return res.status(500).json({
+      ok: false,
+      mensaje: "Error al desactivar 2FA.",
     });
   }
 };
@@ -150,7 +215,6 @@ export const listRoles = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error al listar roles.",
-      detail: err.message,
     });
   }
 };
@@ -178,6 +242,7 @@ export const createRole = async (req, res) => {
       descripcion,
       permisos,
       usuarioId: req.user?.id ?? null,
+      actor: req.user,
     });
 
     return res.status(201).json({
@@ -201,11 +266,12 @@ export const createRole = async (req, res) => {
       });
     }
 
+    if (responderErrorDeRegla(res, err)) return;
+
     console.error("createRole error:", err);
     return res.status(500).json({
       ok: false,
       mensaje: "Error creando rol.",
-      detail: err.message,
     });
   }
 };
@@ -265,11 +331,12 @@ export const updateRole = async (req, res) => {
       });
     }
 
+    if (responderErrorDeRegla(res, err)) return;
+
     console.error("updateRole error:", err);
     return res.status(500).json({
       ok: false,
       mensaje: "Error actualizando rol.",
-      detail: err.message,
     });
   }
 };
@@ -289,7 +356,6 @@ export const listPermisos = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error al listar permisos.",
-      detail: err.message,
     });
   }
 };
@@ -317,7 +383,6 @@ export const getPermisosRol = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error al consultar permisos del rol.",
-      detail: err.message,
     });
   }
 };
@@ -344,6 +409,7 @@ export const setPermisosRol = async (req, res) => {
     const data = await asignarPermisosRol(req.db, rolId, {
       permisos,
       usuarioId: req.user?.id ?? null,
+      actor: req.user,
     });
 
     return res.json({
@@ -368,11 +434,12 @@ export const setPermisosRol = async (req, res) => {
       });
     }
 
+    if (responderErrorDeRegla(res, err)) return;
+
     console.error("setPermisosRol error:", err);
     return res.status(500).json({
       ok: false,
       mensaje: "Error al asignar permisos al rol.",
-      detail: err.message,
     });
   }
 };
@@ -439,7 +506,6 @@ export const updateRoleStatus = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "No se pudo cambiar el estado del rol.",
-      detail: err.message,
     });
   }
 };
@@ -463,7 +529,6 @@ export async function getEmpleados(req, res) {
     return res.status(500).json({
       ok: false,
       message: "Error listando empleados",
-      detail: err.message,
     });
   }
 }
@@ -523,6 +588,7 @@ export async function postEmpleado(req, res) {
       rol_id: Number(rol_id),
       password_temporal,
       usuarioId: req.user?.id ?? null,
+      actor: req.user,
     });
 
     return res.status(201).json({
@@ -537,7 +603,6 @@ export async function postEmpleado(req, res) {
       ok: false,
       message: err.status ? err.message : "Error creando empleado",
       code: err.code,
-      detail: err.message,
     });
   }
 }
@@ -575,8 +640,10 @@ export async function patchEmpleado(req, res) {
       payload.rol_id = Number(req.body.rol_id);
     }
 
-    const data = await actualizarEmpleado(req.db, usuarioId, payload, {
+    const data = await actualizarEmpleado(req.db, usuarioId, {
+      ...payload,
       usuarioId: req.user?.id ?? null,
+      actor: req.user,
     });
 
     return res.json({
@@ -591,7 +658,6 @@ export async function patchEmpleado(req, res) {
       ok: false,
       message: err.status ? err.message : "Error actualizando empleado",
       code: err.code,
-      detail: err.message,
     });
   }
 }
@@ -618,6 +684,7 @@ export async function patchEmpleadoStatus(req, res) {
     const data = await cambiarEstadoEmpleado(req.db, usuarioId, {
       activo,
       usuarioId: req.user?.id ?? null,
+      actor: req.user,
     });
 
     return res.json({
@@ -634,7 +701,6 @@ export async function patchEmpleadoStatus(req, res) {
       ok: false,
       message: err.status ? err.message : "Error cambiando estado del empleado",
       code: err.code,
-      detail: err.message,
     });
   }
 }
@@ -667,7 +733,6 @@ export async function getMisSesiones(req, res) {
     return res.status(500).json({
       ok: false,
       message: "Error obteniendo sesiones",
-      detail: error.message,
     });
   }
 }
@@ -709,7 +774,6 @@ export async function patchRevocarSesion(req, res) {
       ok: false,
       message: error.status ? error.message : "Error revocando sesión",
       code: error.code,
-      detail: error.message,
     });
   }
 }
@@ -743,7 +807,6 @@ export async function patchRevocarOtrasSesiones(req, res) {
       ok: false,
       message: error.status ? error.message : "Error revocando sesiones",
       code: error.code,
-      detail: error.message,
     });
   }
 }
@@ -778,7 +841,6 @@ export async function getEstadoSeguridad(req, res) {
     return res.status(500).json({
       ok: false,
       message: "Error obteniendo estado de seguridad",
-      detail: error.message,
     });
   }
 }

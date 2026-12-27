@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requireRole } from "../middleware/seguridad.js";
+import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 import {
   getProveedores,
   postProveedor,
@@ -10,11 +10,15 @@ import {
 
 const router = Router();
 
-router.use(useInternalDb, requireAuth, requireRole("ADMIN", "EMPLEADO"));
+router.use(useInternalDb, requireAuth);
 
-router.get("/", getProveedores);
-router.post("/", postProveedor);
-router.patch("/:id", patchProveedor);
-router.patch("/:id/status", patchProveedorStatus);
+router.get("/", requirePermission("inventario.proveedores.read"), getProveedores);
+router.post("/", requirePermission("inventario.proveedores.create"), postProveedor);
+router.patch("/:id", requirePermission("inventario.proveedores.update"), patchProveedor);
+router.patch(
+  "/:id/status",
+  requirePermission("inventario.proveedores.deactivate"),
+  patchProveedorStatus,
+);
 
 export default router;
