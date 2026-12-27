@@ -631,7 +631,7 @@ export async function cancelarVentaPOS(
     await exigirCorteAbierto(
       client,
       usuario_id,
-      "Debes tener un corte de caja abierto para registrar una devolución POS.",
+      "Debes tener un corte de caja abierto para anular una venta.",
     );
 
     const { rows: pedidoRows } = await client.query(
@@ -728,7 +728,7 @@ export async function cancelarVentaPOS(
 
     if (variantesMap.size !== detalles.length) {
       const error = new Error(
-        "Una o más variantes de la venta ya no existen; no se puede hacer una devolución automática.",
+        "Una o más variantes de la venta ya no existen; no se puede anular automáticamente.",
       );
       error.code = "CONFLICT";
       throw error;

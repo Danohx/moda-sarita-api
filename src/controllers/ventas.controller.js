@@ -145,7 +145,7 @@ export async function postCancelarVentaPOS(req, res) {
     if (!canRefundOwnSale) {
       return res.status(403).json({
         ok: false,
-        msg: "No tienes permiso para realizar devoluciones POS.",
+        msg: "No tienes permiso para anular ventas.",
         code: "REFUND_PERMISSION_REQUIRED",
       });
     }
