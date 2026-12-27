@@ -8,12 +8,16 @@
   ],
   "crons": [
     {
-      "path": "/api/pedidos/vencer-expirados",
+      "path": "/api/cron/pedidos/vencimientos",
       "schedule": "0 6 * * *"
     },
     {
       "path": "/api/cron/creditos/vencimientos",
       "schedule": "10 6 * * *"
+    },
+    {
+      "path": "/api/cron/avisos/vencimientos",
+      "schedule": "0 16 * * *"
     }
   ]
 }

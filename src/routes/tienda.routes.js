@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requirePermission } from "../middleware/seguridad.js";
+import { requireAuth } from "../middleware/seguridad.js";
 import {
   deleteDireccion,
   getCredito,
@@ -9,11 +9,9 @@ import {
   getPedidoById,
   getPedidos,
   getPerfil,
-  patchCostoEnvioAdmin,
   patchDireccionPrincipal,
   patchPerfil,
   postCancelarPedido,
-  postConfirmarPagoAdmin,
   postDireccion,
   postPedido,
 } from "../controllers/tienda.controller.js";
@@ -21,17 +19,6 @@ import {
 const router = Router();
 
 router.use(useInternalDb, requireAuth);
-
-router.patch(
-  "/admin/pedidos/:id/costo-envio",
-  requirePermission("ventas.pedidos.update"),
-  patchCostoEnvioAdmin,
-);
-router.post(
-  "/admin/pedidos/:id/confirmar-pago",
-  requirePermission("ventas.pedidos.update"),
-  postConfirmarPagoAdmin,
-);
 
 router.get("/perfil", getPerfil);
 router.patch("/perfil", patchPerfil);

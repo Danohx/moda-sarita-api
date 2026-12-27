@@ -155,6 +155,71 @@ export async function getConfigPOS(db) {
   };
 }
 
+export async function getConfigApartados(db) {
+  const { rows } = await db.query(
+    `
+      SELECT clave, valor
+      FROM configuracion.parametros_sistema
+      WHERE clave LIKE 'apartados.%';
+    `,
+  );
+
+  const map = Object.fromEntries(rows.map((row) => [row.clave, row.valor]));
+  const numero = (clave, porDefecto) => {
+    const n = Number(map[clave] ?? porDefecto);
+    return Number.isFinite(n) && n >= 0 ? n : porDefecto;
+  };
+
+  return {
+    anticipoNoReembolsable: map["apartados.anticipo_no_reembolsable"] ?? true,
+    diasAviso: numero("apartados.dias_aviso_vencimiento", 3),
+    diasLimiteDefault: numero("apartados.dias_limite_default", 30),
+    montoMinimoAnticipo: numero("apartados.monto_minimo_anticipo", 0),
+    porcentajeMinimoAnticipo: Math.min(
+      numero("apartados.porcentaje_minimo_anticipo", 0),
+      100,
+    ),
+    permitirAbonos: map["apartados.permitir_abonos"] ?? true,
+    politica: map["apartados.politica"] ?? "",
+    soloClientesAutorizados: map["apartados.solo_clientes_autorizados"] ?? true,
+    vencerAutomaticamente: map["apartados.vencer_automaticamente"] ?? true,
+  };
+}
+
+/** Días antes de cada cuota en que se avisa a la clienta. 0 lo desactiva. */
+export async function getDiasAvisoCredito(db) {
+  const { rows } = await db.query(
+    "SELECT valor FROM configuracion.parametros_sistema WHERE clave = 'credito.dias_aviso_cuota'",
+  );
+  const dias = Number(rows[0]?.valor ?? 1);
+  return Number.isInteger(dias) && dias >= 0 ? dias : 1;
+}
+
+/** Horas que se reserva un pedido web sin pagar. 0 desactiva la cancelación. */
+export async function getHorasReservaWeb(db) {
+  const horas = await getParametroNumber(
+    db,
+    "ventas.horas_reserva_pedido_web",
+    72,
+  );
+  return Math.max(0, horas);
+}
+
+/**
+ * Motivo de un ajuste de inventario. Devuelve null si falta y Ajustes lo exige.
+ */
+export async function resolverMotivoAjuste(db, motivo) {
+  const texto = String(motivo ?? "").trim();
+  if (texto.length >= 3) return texto;
+
+  const obligatorio = await getParametroBool(
+    db,
+    "inventario.motivo_obligatorio_ajuste",
+    true,
+  );
+  return obligatorio ? null : texto || "Ajuste sin motivo";
+}
+
 export async function getConfigCheckout(db) {
   const [
     habilitado,

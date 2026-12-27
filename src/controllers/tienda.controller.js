@@ -1,6 +1,5 @@
 import {
   cancelPedidoWebCliente,
-  confirmPagoPedidoWeb,
   createDireccionTienda,
   createPedidoWeb,
   deleteDireccionTienda,
@@ -11,7 +10,6 @@ import {
   listMovimientosCreditoTienda,
   listPedidosWebCliente,
   setDireccionPrincipalTienda,
-  updateCostoEnvioPedidoWeb,
   updatePerfilTienda,
 } from "../models/tienda.model.js";
 
@@ -146,26 +144,5 @@ export async function postCancelarPedido(req, res) {
     return res.json({ ok: true, msg: "Pedido cancelado", data });
   } catch (error) {
     return handleError(res, error, "Error cancelando el pedido");
-  }
-}
-
-export async function patchCostoEnvioAdmin(req, res) {
-  try {
-    const data = await updateCostoEnvioPedidoWeb(req.db, req.params.id, req.body?.costo_envio);
-    return res.json({ ok: true, msg: "Costo de envío confirmado", data });
-  } catch (error) {
-    return handleError(res, error, "Error actualizando el costo de envío");
-  }
-}
-
-export async function postConfirmarPagoAdmin(req, res) {
-  try {
-    const data = await confirmPagoPedidoWeb(req.db, req.params.id, {
-      usuarioId: req.user.id,
-      referenciaExterna: req.body?.referencia_externa,
-    });
-    return res.json({ ok: true, msg: "Pago confirmado y stock descontado", data });
-  } catch (error) {
-    return handleError(res, error, "Error confirmando el pago web");
   }
 }

@@ -3,6 +3,15 @@ import {
   lockVariantesForUpdate,
   assertStockDisponible,
 } from "./stock.model.js";
+import { validarMetodoPagoReal } from "./credito.model.js";
+import { exigirCorteAbierto } from "./corteCaja.model.js";
+import {
+  getConfigApartados,
+  getConfigPOS,
+  getHorasReservaWeb,
+} from "../services/configuracion.service.js";
+
+const HOY_MEXICO = "(now() AT TIME ZONE 'America/Mexico_City')::date";
 
 export async function listPedidosAdmin(
   db,
@@ -27,6 +36,9 @@ export async function listPedidosAdmin(
       vpr.fecha_cancelacion,
       vpr.liquidado_at,
       vpr.observaciones,
+      vpr.tipo_entrega,
+      vpr.costo_envio_confirmado,
+      vpr.metodo_pago_solicitado,
       COALESCE((
         SELECT SUM(
           CASE
@@ -77,13 +89,51 @@ export async function listPedidosAdmin(
         OR vpr.folio::text ILIKE '%' || $4 || '%'
         OR COALESCE(vpr.cliente_nombre, '') ILIKE '%' || $4 || '%'
       )
-    ORDER BY vpr.folio ASC
+    ORDER BY vpr.folio DESC
     LIMIT $5 OFFSET $6;
   `;
 
   const { rows } = await db.query(sql, [tipo, estado, cliente_id, q, limit, offset]);
 
-  return rows;
+  const { rows: totalRows } = await db.query(
+    `
+      SELECT COUNT(*)::int AS total
+      FROM ventas.pedidos p
+      LEFT JOIN clientes.clientes c ON c.id = p.cliente_id
+      WHERE ($1::text IS NULL OR p.tipo::text = $1)
+        AND ($2::text IS NULL OR p.estado::text = $2)
+        AND ($3::uuid IS NULL OR p.cliente_id = $3::uuid)
+        AND (
+          $4::text IS NULL
+          OR p.folio::text ILIKE '%' || $4 || '%'
+          OR CONCAT_WS(' ', c.nombres, c.apellido_paterno, c.apellido_materno)
+             ILIKE '%' || $4 || '%'
+        )
+    `,
+    [tipo, estado, cliente_id, q],
+  );
+
+  const horasReserva = await getHorasReservaWeb(db);
+
+  return {
+    items: rows.map((row) => conVencimientoReserva(row, horasReserva)),
+    total: totalRows[0].total,
+  };
+}
+
+// Los pedidos web sin pagar apartan stock solo por un tiempo.
+function conVencimientoReserva(pedido, horasReserva) {
+  const vence =
+    pedido.tipo === "WEB" && pedido.estado === "PENDIENTE" && horasReserva > 0;
+
+  return {
+    ...pedido,
+    reserva_vence_at: vence
+      ? new Date(
+          new Date(pedido.fecha_creacion).getTime() + horasReserva * 3_600_000,
+        )
+      : null,
+  };
 }
 
 export async function getPedidoResumenById(db, id) {
@@ -93,6 +143,8 @@ export async function getPedidoResumenById(db, id) {
       vpr.folio,
       vpr.cliente_id,
       vpr.cliente_nombre,
+      c.telefono AS cliente_telefono,
+      c.email AS cliente_email,
       vpr.vendedor_id,
       CONCAT_WS(
         ' ',
@@ -112,6 +164,9 @@ export async function getPedidoResumenById(db, id) {
       vpr.fecha_cancelacion,
       vpr.liquidado_at,
       vpr.observaciones,
+      vpr.tipo_entrega,
+      vpr.costo_envio_confirmado,
+      vpr.metodo_pago_solicitado,
       COALESCE((
         SELECT SUM(
           CASE
@@ -143,6 +198,7 @@ export async function getPedidoResumenById(db, id) {
       )::numeric(12,2) AS saldo_pendiente
     FROM ventas.v_pedidos_resumen vpr
     LEFT JOIN seguridad.usuarios u ON u.id = vpr.vendedor_id
+    LEFT JOIN clientes.clientes c ON c.id = vpr.cliente_id
     WHERE vpr.id = $1;
   `;
 
@@ -230,11 +286,21 @@ export async function getPedidoDetalleAdmin(db, pedidoId) {
 
   const detalles = await listPedidoDetalles(db, pedidoId);
   const pagos = await listPedidoPagos(db, pedidoId);
+  const { rows: direccionRows } = await db.query(
+    `
+      SELECT nombre_destinatario, telefono, calle, numero_exterior,
+             numero_interior, colonia, ciudad, estado, codigo_postal, referencias
+      FROM ventas.direcciones_pedido
+      WHERE pedido_id = $1::uuid
+    `,
+    [pedidoId],
+  );
 
   return {
-    pedido,
+    pedido: conVencimientoReserva(pedido, await getHorasReservaWeb(db)),
     detalles,
     pagos,
+    direccion: direccionRows[0] ?? null,
   };
 }
 
@@ -244,13 +310,29 @@ function createModelError(message, status = 400) {
   return error;
 }
 
+// Todo dinero de un apartado entra o sale con un método activo y, si Ajustes lo
+// pide, dentro de un turno de caja abierto.
+async function validarCobroApartado(
+  client,
+  { usuarioId, metodo, referencia, canal = "ADMIN" },
+) {
+  await validarMetodoPagoReal(client, metodo, {
+    canal,
+    referenciaExterna: referencia,
+  });
+
+  const { requerirCorteAbierto } = await getConfigPOS(client);
+  if (requerirCorteAbierto) await exigirCorteAbierto(client, usuarioId);
+}
+
 export async function crearApartado(
   db,
   {
     cliente_id,
     vendedor_id,
     items,
-    fecha_limite_apartado,
+    fecha_limite_apartado = null,
+    notas = null,
     anticipo = 0,
     metodo_pago = null,
     referencia_externa = null,
@@ -261,14 +343,22 @@ export async function crearApartado(
   }
 
   const compactItems = normalizeStockItems(items);
-  const anticipoNum = Number(anticipo || 0);
+  const anticipoNum = Math.round(Number(anticipo || 0) * 100) / 100;
+  const notasFinal = String(notas ?? "").trim() || null;
 
   if (!Number.isFinite(anticipoNum) || anticipoNum < 0) {
     throw createModelError("El anticipo no puede ser negativo", 400);
   }
 
-  if (!fecha_limite_apartado) {
-    throw createModelError("fecha_limite_apartado es requerida", 400);
+  if (notasFinal && notasFinal.length > 500) {
+    throw createModelError("Las notas no pueden exceder 500 caracteres", 400);
+  }
+
+  if (
+    fecha_limite_apartado &&
+    !/^\d{4}-\d{2}-\d{2}$/.test(String(fecha_limite_apartado))
+  ) {
+    throw createModelError("La fecha límite debe tener formato AAAA-MM-DD", 400);
   }
 
   const client = await db.connect();
@@ -279,6 +369,25 @@ export async function crearApartado(
     await client.query("SELECT set_config('app.user_id', $1, true)", [
       vendedor_id ? String(vendedor_id) : "",
     ]);
+
+    const config = await getConfigApartados(client);
+
+    const { rows: fechaRows } = await client.query(
+      `
+        SELECT
+          COALESCE($1::date, ${HOY_MEXICO} + $2::int)::text AS fecha,
+          COALESCE($1::date, ${HOY_MEXICO} + $2::int) > ${HOY_MEXICO} AS valida
+      `,
+      [
+        fecha_limite_apartado || null,
+        Math.max(1, Math.trunc(config.diasLimiteDefault)),
+      ],
+    );
+    const fechaLimite = fechaRows[0].fecha;
+
+    if (!fechaRows[0].valida) {
+      throw createModelError("La fecha límite debe ser posterior a hoy", 400);
+    }
 
     const { rows: clienteRows } = await client.query(
       `
@@ -300,7 +409,7 @@ export async function crearApartado(
       throw createModelError("El cliente está inactivo", 409);
     }
 
-    if (cliente.puede_apartar !== true) {
+    if (config.soloClientesAutorizados && cliente.puede_apartar !== true) {
       throw createModelError("El cliente no está autorizado para apartados", 403);
     }
 
@@ -350,8 +459,32 @@ export async function crearApartado(
       throw createModelError("El anticipo no puede ser mayor al total", 400);
     }
 
-    if (anticipoNum > 0 && !metodo_pago) {
-      throw createModelError("metodo_pago requerido cuando hay anticipo", 400);
+    const anticipoMinimo = Math.min(
+      subtotal,
+      Math.max(
+        config.montoMinimoAnticipo,
+        Math.round(subtotal * config.porcentajeMinimoAnticipo) / 100,
+      ),
+    );
+
+    if (anticipoNum < anticipoMinimo) {
+      throw createModelError(
+        `El anticipo mínimo para este apartado es de $${anticipoMinimo.toFixed(2)}`,
+        400,
+      );
+    }
+
+    if (anticipoNum > 0) {
+      if (!metodo_pago) {
+        throw createModelError("metodo_pago requerido cuando hay anticipo", 400);
+      }
+
+      await validarCobroApartado(client, {
+        usuarioId: vendedor_id,
+        metodo: metodo_pago,
+        referencia: referencia_externa,
+        canal: "POS",
+      });
     }
 
     const { rows: pedidoRows } = await client.query(
@@ -365,12 +498,13 @@ export async function crearApartado(
           descuento,
           costo_envio,
           total,
-          fecha_limite_apartado
+          fecha_limite_apartado,
+          observaciones
         )
-        VALUES ($1::uuid, $2::uuid, 'APARTADO', 'ACTIVO', $3, 0, 0, $3, $4)
+        VALUES ($1::uuid, $2::uuid, 'APARTADO', 'ACTIVO', $3, 0, 0, $3, $4, $5)
         RETURNING *
       `,
-      [cliente_id, vendedor_id, subtotal, fecha_limite_apartado],
+      [cliente_id, vendedor_id, subtotal, fechaLimite, notasFinal],
     );
 
     const pedido = pedidoRows[0];
@@ -437,7 +571,7 @@ export async function crearApartado(
         `,
         [
           pedido.id,
-          Math.round(anticipoNum * 100) / 100,
+          anticipoNum,
           String(metodo_pago).trim().toUpperCase(),
           referencia_externa ? String(referencia_externa).trim() : null,
           vendedor_id,
@@ -500,6 +634,14 @@ export async function registrarAbonoApartado(
       );
     }
 
+    const { permitirAbonos } = await getConfigApartados(client);
+    if (!permitirAbonos) {
+      throw createModelError(
+        "Los abonos parciales están desactivados en Ajustes. Liquida el apartado completo.",
+        409,
+      );
+    }
+
     const pagosSql = `
       SELECT COALESCE(SUM(monto), 0) AS total_pagado
       FROM ventas.pagos
@@ -512,8 +654,8 @@ export async function registrarAbonoApartado(
 
     const total = Number(pedido.total);
     const totalPagado = Number(pagosResult.rows[0]?.total_pagado ?? 0);
-    const saldoPendiente = total - totalPagado;
-    const montoAbono = Number(monto);
+    const saldoPendiente = Math.round((total - totalPagado) * 100) / 100;
+    const montoAbono = Math.round(Number(monto) * 100) / 100;
 
     if (!Number.isFinite(montoAbono) || montoAbono <= 0) {
       throw createModelError("El monto del abono debe ser mayor a 0", 400);
@@ -536,6 +678,12 @@ export async function registrarAbonoApartado(
         400,
       );
     }
+
+    await validarCobroApartado(client, {
+      usuarioId: usuario_id,
+      metodo,
+      referencia: referencia_externa,
+    });
 
     const insertPagoSql = `
       INSERT INTO ventas.pagos (
@@ -741,6 +889,16 @@ export async function cancelarApartado(
       );
     }
 
+    if (montoReembolso > 0) {
+      const { anticipoNoReembolsable } = await getConfigApartados(client);
+      if (anticipoNoReembolsable) {
+        throw createModelError(
+          "Los pagos de apartados no son reembolsables según Ajustes.",
+          409,
+        );
+      }
+    }
+
     let reembolsoGenerado = null;
 
     if (montoReembolso > 0) {
@@ -756,6 +914,12 @@ export async function cancelarApartado(
           400,
         );
       }
+
+      await validarCobroApartado(client, {
+        usuarioId: usuario_id,
+        metodo: metodoReembolso,
+        referencia: reembolso?.referencia_externa,
+      });
 
       const { rows } = await client.query(
         `
@@ -970,46 +1134,50 @@ export async function liquidarApartado(
 
     const total = Number(pedido.total);
     const totalPagado = Number(pagosResult.rows[0]?.total_pagado ?? 0);
-    const saldoPendiente = total - totalPagado;
+    const saldoPendiente = Math.round((total - totalPagado) * 100) / 100;
 
-    if (!Number.isFinite(saldoPendiente) || saldoPendiente <= 0) {
-      throw createModelError(
-        "El apartado no tiene saldo pendiente para liquidar",
-        409,
-      );
-    }
+    // Si el anticipo ya cubrió el total, liquidar solo entrega la mercancía.
+    let pagoGenerado = null;
 
-    const insertPagoSql = `
-      INSERT INTO ventas.pagos (
-        pedido_id,
-        monto,
+    if (saldoPendiente > 0) {
+      await validarCobroApartado(client, {
+        usuarioId: usuario_id,
         metodo,
-        referencia_externa,
-        concepto,
-        estado,
-        usuario_id
-      )
-      VALUES (
-        $1,
-        $2,
-        $3,
-        $4,
-        'LIQUIDACION_APARTADO',
-        'CONFIRMADO',
-        $5
-      )
-      RETURNING id;
-    `;
+        referencia: referencia_externa,
+      });
 
-    const pagoResult = await client.query(insertPagoSql, [
-      pedidoId,
-      saldoPendiente,
-      metodo,
-      referencia_externa ?? null,
-      usuario_id ?? null,
-    ]);
+      const insertPagoSql = `
+        INSERT INTO ventas.pagos (
+          pedido_id,
+          monto,
+          metodo,
+          referencia_externa,
+          concepto,
+          estado,
+          usuario_id
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4,
+          'LIQUIDACION_APARTADO',
+          'CONFIRMADO',
+          $5
+        )
+        RETURNING id;
+      `;
 
-    const pagoGenerado = pagoResult.rows[0];
+      const pagoResult = await client.query(insertPagoSql, [
+        pedidoId,
+        saldoPendiente,
+        metodo,
+        referencia_externa ?? null,
+        usuario_id ?? null,
+      ]);
+
+      pagoGenerado = pagoResult.rows[0];
+    }
 
     const updatePedidoSql = `
       UPDATE ventas.pedidos
@@ -1090,140 +1258,109 @@ export async function liquidarApartado(
   }
 }
 
-export async function vencerApartadosExpirados(db) {
-  const client = await db.connect();
-  let committed = false;
-
-  try {
-    await client.query("BEGIN");
-
-    const pedidosSql = `
+/**
+ * Vence los apartados cuya fecha límite ya pasó y libera su stock. Cada uno va
+ * en su propia transacción para que uno inconsistente no detenga a los demás.
+ */
+export async function vencerApartadosExpirados(db, { usuarioId = null } = {}) {
+  const { rows } = await db.query(
+    `
       SELECT id, folio
       FROM ventas.pedidos
       WHERE tipo = 'APARTADO'
         AND estado = 'ACTIVO'
-        AND fecha_limite_apartado < CURRENT_DATE
-      ORDER BY id
-      FOR UPDATE;
-    `;
+        AND fecha_limite_apartado < ${HOY_MEXICO}
+      ORDER BY fecha_limite_apartado, id
+    `,
+  );
 
-    const pedidosResult = await client.query(pedidosSql);
-    const pedidos = pedidosResult.rows;
+  const pedidos = [];
+  const errores = [];
 
-    if (pedidos.length === 0) {
-      await client.query("COMMIT");
-      committed = true;
-
-      return {
-        vencidos: 0,
-        pedidos: [],
-        message: "No hay apartados expirados por vencer",
-      };
+  for (const { id, folio } of rows) {
+    try {
+      const vencido = await vencerApartado(db, id, usuarioId);
+      if (vencido) pedidos.push(vencido);
+    } catch (error) {
+      console.error(`No se pudo vencer el apartado ${folio}:`, error);
+      errores.push({ id, folio, mensaje: error.message });
     }
+  }
 
-    const pedidoIds = pedidos.map((pedido) => pedido.id);
+  return {
+    vencidos: pedidos.length,
+    pedidos,
+    errores,
+    message:
+      pedidos.length > 0
+        ? "Apartados expirados vencidos correctamente"
+        : "No hay apartados expirados por vencer",
+  };
+}
 
-    const detallesSql = `
-      SELECT
-        variante_id,
-        SUM(cantidad)::int AS cantidad
-      FROM ventas.detalles_pedido
-      WHERE pedido_id = ANY($1::uuid[])
-      GROUP BY variante_id;
-    `;
+async function vencerApartado(db, pedidoId, usuarioId) {
+  const client = await db.connect();
 
-    const detallesResult = await client.query(detallesSql, [pedidoIds]);
-    const detalles = detallesResult.rows;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.user_id', $1, true)", [
+      usuarioId ? String(usuarioId) : "",
+    ]);
 
-    const varianteIds = detalles.map((detalle) => detalle.variante_id);
+    // Pudo liquidarse o cancelarse después de armar la lista.
+    const { rows } = await client.query(
+      `
+        UPDATE ventas.pedidos
+        SET estado = 'VENCIDO', vencido_at = now()
+        WHERE id = $1::uuid
+          AND estado = 'ACTIVO'
+          AND fecha_limite_apartado < ${HOY_MEXICO}
+        RETURNING id, folio, estado, fecha_limite_apartado, vencido_at
+      `,
+      [pedidoId],
+    );
 
-    if (varianteIds.length > 0) {
-      const variantesSql = `
-        SELECT id, stock_apartado
-        FROM inventario.variantes_producto
-        WHERE id = ANY($1::uuid[])
-        ORDER BY id
-        FOR UPDATE;
-      `;
+    if (rows[0]) {
+      const { rows: detalles } = await client.query(
+        `
+          SELECT variante_id, SUM(cantidad)::int AS cantidad
+          FROM ventas.detalles_pedido
+          WHERE pedido_id = $1::uuid
+          GROUP BY variante_id
+          ORDER BY variante_id
+        `,
+        [pedidoId],
+      );
 
-      const variantesResult = await client.query(variantesSql, [varianteIds]);
-
-      if (variantesResult.rows.length !== varianteIds.length) {
-        throw createModelError(
-          "Una o más variantes de los apartados expirados no existen",
-          409,
-        );
-      }
-
-      const variantesMap = new Map(
-        variantesResult.rows.map((variante) => [variante.id, variante]),
+      await lockVariantesForUpdate(
+        client,
+        detalles.map((detalle) => detalle.variante_id),
       );
 
       for (const detalle of detalles) {
-        const variante = variantesMap.get(detalle.variante_id);
-        const stockApartado = Number(variante.stock_apartado);
-        const cantidad = Number(detalle.cantidad);
+        const { rowCount } = await client.query(
+          `
+            UPDATE inventario.variantes_producto
+            SET stock_apartado = stock_apartado - $2, updated_at = now()
+            WHERE id = $1::uuid AND stock_apartado >= $2
+          `,
+          [detalle.variante_id, detalle.cantidad],
+        );
 
-        if (stockApartado < cantidad) {
+        if (rowCount === 0) {
           throw createModelError(
-            `Stock apartado insuficiente para vencer la variante ${detalle.variante_id}`,
-            409,
-          );
-        }
-      }
-
-      for (const detalle of detalles) {
-        const updateStockSql = `
-          UPDATE inventario.variantes_producto
-          SET
-            stock_apartado = stock_apartado - $2,
-            updated_at = now()
-          WHERE id = $1
-            AND stock_apartado >= $2
-          RETURNING id, stock_apartado;
-        `;
-
-        const updateResult = await client.query(updateStockSql, [
-          detalle.variante_id,
-          Number(detalle.cantidad),
-        ]);
-
-        if (updateResult.rows.length === 0) {
-          throw createModelError(
-            `No se pudo liberar stock apartado para la variante ${detalle.variante_id}`,
+            `Stock apartado insuficiente para la variante ${detalle.variante_id}`,
             409,
           );
         }
       }
     }
-
-    const updatePedidosSql = `
-      UPDATE ventas.pedidos
-      SET
-        estado = 'VENCIDO',
-        vencido_at = now()
-      WHERE id = ANY($1::uuid[])
-      RETURNING id, folio, estado, fecha_limite_apartado, vencido_at;
-    `;
-
-    const updatePedidosResult = await client.query(updatePedidosSql, [
-      pedidoIds,
-    ]);
 
     await client.query("COMMIT");
-    committed = true;
-
-    return {
-      vencidos: updatePedidosResult.rows.length,
-      pedidos: updatePedidosResult.rows,
-      message: "Apartados expirados vencidos correctamente",
-    };
-  } catch (err) {
-    if (!committed) {
-      await client.query("ROLLBACK");
-    }
-
-    throw err;
+    return rows[0] ?? null;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
   } finally {
     client.release();
   }
@@ -1293,11 +1430,19 @@ export async function getPagoTicketData(db, pedidoId, pagoId) {
   };
 }
 
-export async function cambiarEstadoPedidoWeb(db, pedidoId, nuevoEstado) {
+export async function cambiarEstadoPedidoWeb(
+  db,
+  pedidoId,
+  nuevoEstado,
+  { usuarioId = null } = {},
+) {
   const client = await db.connect();
 
   try {
     await client.query("BEGIN");
+    await client.query("SELECT set_config('app.user_id', $1, true)", [
+      usuarioId ? String(usuarioId) : "",
+    ]);
 
     const { rows } = await client.query(
       `
@@ -1305,7 +1450,8 @@ export async function cambiarEstadoPedidoWeb(db, pedidoId, nuevoEstado) {
           id,
           folio,
           tipo,
-          estado
+          estado,
+          tipo_entrega
         FROM ventas.pedidos
         WHERE id = $1::uuid
         FOR UPDATE
@@ -1327,10 +1473,11 @@ export async function cambiarEstadoPedidoWeb(db, pedidoId, nuevoEstado) {
       throw error;
     }
 
-    const transicionesValidas = {
-      PAGADO: "ENVIADO",
-      ENVIADO: "ENTREGADO",
-    };
+    // Lo que se recoge en tienda no pasa por envío.
+    const transicionesValidas =
+      pedido.tipo_entrega === "RECOGER"
+        ? { PAGADO: "ENTREGADO", ENVIADO: "ENTREGADO" }
+        : { PAGADO: "ENVIADO", ENVIADO: "ENTREGADO" };
 
     const estadoEsperado = transicionesValidas[pedido.estado];
 

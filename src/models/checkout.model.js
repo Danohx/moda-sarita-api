@@ -353,12 +353,12 @@ async function getMetodoPagoWeb(client, metodo) {
   return rows[0] || null;
 }
 
-async function calcularCupon(
+export async function calcularCupon(
   client,
   codigo,
   subtotal,
   clienteId,
-  { bloquear = true } = {},
+  { canal: canalVenta = "WEB" } = {},
 ) {
   if (!codigo) {
     return {
@@ -378,15 +378,14 @@ async function calcularCupon(
     };
   }
 
-  if (!clienteId) {
+  // En mostrador se puede vender sin cliente; en la web siempre hay uno.
+  if (!clienteId && canalVenta === "WEB") {
     throw checkoutError(
       "Se requiere un cliente para aplicar el cupón.",
       400,
       "COUPON_CUSTOMER_REQUIRED",
     );
   }
-
-  const lockClause = bloquear ? "FOR UPDATE" : "";
 
   const { rows } = await client.query(
     `
@@ -436,11 +435,13 @@ async function calcularCupon(
     .trim()
     .toUpperCase();
 
-  if (!["WEB", "AMBOS"].includes(canal)) {
+  if (![canalVenta, "AMBOS"].includes(canal)) {
     throw checkoutError(
-      "Este cupón no está disponible para compras en línea.",
+      canalVenta === "WEB"
+        ? "Este cupón no está disponible para compras en línea."
+        : "Este cupón solo es válido para compras en línea.",
       400,
-      "COUPON_NOT_AVAILABLE_WEB",
+      `COUPON_NOT_AVAILABLE_${canalVenta}`,
     );
   }
 
@@ -458,7 +459,9 @@ async function calcularCupon(
 
   if (cupon.solo_clientes_registrados === true && !clienteId) {
     throw checkoutError(
-      "Este cupón requiere una cuenta registrada.",
+      canalVenta === "WEB"
+        ? "Este cupón requiere una cuenta registrada."
+        : "Selecciona al cliente: este cupón es solo para clientes registrados.",
       400,
       "REGISTERED_CUSTOMER_REQUIRED",
     );
@@ -511,6 +514,14 @@ async function calcularCupon(
       ? null
       : Number(cupon.uso_maximo_por_cliente);
 
+  if (usoMaximoPorCliente !== null && !clienteId) {
+    throw checkoutError(
+      "Selecciona al cliente: este cupón tiene un límite de usos por cliente.",
+      400,
+      "COUPON_CUSTOMER_REQUIRED",
+    );
+  }
+
   if (usoMaximoPorCliente !== null && usosCliente >= usoMaximoPorCliente) {
     throw checkoutError(
       usoMaximoPorCliente === 1
@@ -562,6 +573,7 @@ async function calcularCupon(
   return {
     cupon_id: cupon.id,
     codigo: cupon.codigo,
+    acumulable: cupon.acumulable === true,
     descuento,
 
     uso_maximo: usoMaximo,
@@ -1564,7 +1576,7 @@ export async function cancelarPedidoWeb(
     await client.query("BEGIN");
 
     await client.query("SELECT set_config('app.user_id', $1, true)", [
-      usuarioId,
+      usuarioId ? String(usuarioId) : "",
     ]);
 
     const { rows: pedidoRows } = await client.query(
@@ -1614,9 +1626,10 @@ export async function cancelarPedidoWeb(
       `
         SELECT
           variante_id,
-          cantidad
+          SUM(cantidad) AS cantidad
         FROM ventas.detalles_pedido
         WHERE pedido_id = $1::uuid
+        GROUP BY variante_id
         ORDER BY variante_id
       `,
       [pedido.id],
@@ -1650,7 +1663,13 @@ export async function cancelarPedidoWeb(
         );
       }
 
-      for (const detalle of detalles) {
+      // Hay pedidos históricos que nunca apartaron mercancía: se cancelan sin
+      // mover inventario.
+      const reservados = variantes.every((v) => Number(v.stock_apartado) === 0)
+        ? []
+        : detalles;
+
+      for (const detalle of reservados) {
         const variante = variantesMap.get(detalle.variante_id);
 
         if (Number(variante.stock_apartado) < Number(detalle.cantidad)) {
@@ -1662,7 +1681,7 @@ export async function cancelarPedidoWeb(
         }
       }
 
-      for (const detalle of detalles) {
+      for (const detalle of reservados) {
         const stockResult = await client.query(
           `
             UPDATE inventario.variantes_producto
@@ -1800,9 +1819,7 @@ export async function validarCuponCheckout(db, usuarioId, { codigo, items }) {
 
   subtotal = money(subtotal);
 
-  const cupon = await calcularCupon(db, codigo, subtotal, cliente.id, {
-    bloquear: false,
-  });
+  const cupon = await calcularCupon(db, codigo, subtotal, cliente.id);
 
   const total = money(subtotal - cupon.descuento);
 
