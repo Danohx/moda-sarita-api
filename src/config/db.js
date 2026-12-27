@@ -15,7 +15,7 @@ function makePool(urlEnvName) {
 
   return new Pool({
     connectionString,
-    ssl: isProduction ? { rejectUnauthorized: false } : false,
+    ssl: isProduction ? { rejectUnauthorized: true } : false,
     idleTimeoutMillis: 120000,
   });
 }
