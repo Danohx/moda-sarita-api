@@ -1,8 +1,8 @@
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
 import { body, validationResult } from "express-validator";
 import {
   register,
+  verifyEmail,
   login,
   sendMagicLink,
   verifyMagicLink,
@@ -16,7 +16,14 @@ import {
   getMe,
 } from "../controllers/auth.controller.js";
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requirePermission } from "../middleware/seguridad.js";
+import { requireAuth } from "../middleware/seguridad.js";
+import {
+  forgotPasswordLimiter,
+  loginLimiter,
+  magicLinkLimiter,
+  registerLimiter,
+  tokenLimiter,
+} from "../middleware/rateLimit.js";
 
 const router = Router();
 
@@ -32,34 +39,15 @@ const validar = (req, res, next) => {
   next();
 };
 
-const loginLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { ok: false, msg: "Demasiados intentos. Intenta más tarde." },
-});
-
-const magicLinkLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { ok: false, msg: "Demasiadas solicitudes. Intenta más tarde." },
-});
-
-const forgotPasswordLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000,
-  max: 3,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { ok: false, msg: "Has superado el límite. Espera 5 minutos." },
-});
+// Conserva el correo tal como lo escribió la persona; solo unifica mayúsculas.
+const correoValido = () =>
+  body("correo").isString().trim().toLowerCase().isEmail().isLength({ max: 150 });
 
 router.use(useInternalDb);
 
 router.post(
   "/register",
+  registerLimiter,
   body("nombre")
     .trim()
     .notEmpty()
@@ -72,16 +60,26 @@ router.post(
     .optional({ nullable: true })
     .trim()
     .matches(/^[a-zA-ZÁ-ÿ\u00f1\u00d1\s]*$/),
-  body("correo").trim().isEmail().normalizeEmail(),
+  correoValido(),
   body("contrasena").isString().isLength({ min: 8 }),
+  body("aceptaTerminos").optional().isBoolean({ strict: true }),
   validar,
   register,
 );
 
 router.post(
+  "/verify-email",
+  tokenLimiter,
+  body("token").isString().notEmpty(),
+  body("contrasena").isString().notEmpty(),
+  validar,
+  verifyEmail,
+);
+
+router.post(
   "/login",
   loginLimiter,
-  body("correo").trim().isEmail().normalizeEmail(),
+  correoValido(),
   body("contrasena").isString().notEmpty(),
   validar,
   login,
@@ -90,13 +88,14 @@ router.post(
 router.post(
   "/magic-link",
   magicLinkLimiter,
-  body("correo").trim().isEmail().normalizeEmail(),
+  correoValido(),
   validar,
   sendMagicLink,
 );
 
 router.post(
   "/magic-verify",
+  tokenLimiter,
   body("token").isString().notEmpty(),
   validar,
   verifyMagicLink,
@@ -104,6 +103,7 @@ router.post(
 
 router.post(
   "/2fa-verify",
+  tokenLimiter,
   body("tempToken").isString().notEmpty(),
   body("otpCode").isString().notEmpty(),
   validar,
@@ -113,13 +113,14 @@ router.post(
 router.post(
   "/forgot-password",
   forgotPasswordLimiter,
-  body("correo").trim().isEmail().normalizeEmail(),
+  correoValido(),
   validar,
   requestPasswordReset,
 );
 
 router.post(
   "/reset-password",
+  tokenLimiter,
   body("token").isString().notEmpty(),
   body("nuevaContrasena").isString().isLength({ min: 8 }),
   validar,
@@ -143,18 +144,5 @@ router.post(
 router.post("/revoke-all", requireAuth, revokeAllSessions);
 router.get("/verify", requireAuth, verifySession);
 router.get("/me", requireAuth, getMe);
-
-router.get(
-  "/rbac-test",
-  requireAuth,
-  requirePermission("seguridad.roles.manage"),
-  (req, res) => {
-    res.json({
-      ok: true,
-      mensaje: "Tienes permiso seguridad.roles.manage",
-      user: req.user,
-    });
-  },
-);
 
 export default router;

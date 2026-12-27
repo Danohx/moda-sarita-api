@@ -1,41 +1,98 @@
-import jwt from "jsonwebtoken";
-import nodemailer from "nodemailer";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import {
   generateAccessToken,
+  generateMagicToken,
   generateRefreshToken,
   generateTempToken,
+  verifyMagicToken,
   verifyTempToken,
   verify2FAToken,
   verifyRefreshToken,
   hashToken,
 } from "../middleware/seguridad.js";
+import {
+  activarRegistro,
+  buscarRegistroPendiente,
+  buscarUsuarioPorCorreo,
+  crearSesion,
+  estaPendiente,
+  excedeLimite,
+  existeSesion,
+  guardarRegistroPendiente,
+  registrarIntento,
+} from "../models/acceso.model.js";
+import {
+  enviarEnlaceMagico,
+  enviarRecuperacion,
+  enviarVerificacionCorreo,
+} from "../services/correoAcceso.service.js";
 
 const passwordRegex =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.#_-])[A-Za-z\d@$!%*?&.#_-]{8,}$/;
 
+const HORA = 60 * 60 * 1000;
+const DURACION_SESION = 7 * 24 * HORA;
+
+// Se compara contra este hash cuando el correo no existe, para que la
+// respuesta tarde lo mismo y no revele qué correos están registrados.
+const HASH_INEXISTENTE = bcrypt.hashSync(crypto.randomUUID(), 10);
+
+// req.ip respeta "trust proxy"; no se leen cabeceras que el cliente puede falsificar.
 function getIp(req) {
-  const ip = req.headers["cf-connecting-ip"] || req.ip || "127.0.0.1";
-  return String(ip).replace("::1", "127.0.0.1");
+  return String(req.ip || "127.0.0.1")
+    .replace(/^::ffff:/, "")
+    .replace(/^::1$/, "127.0.0.1");
 }
 
-function mailTransporter() {
-  return nodemailer.createTransport({
-    service: "gmail",
-    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
+function demasiadosIntentos(res) {
+  return res.status(429).json({
+    ok: false,
+    code: "DEMASIADOS_INTENTOS",
+    mensaje: "Demasiados intentos. Espera unos minutos y vuelve a intentarlo.",
   });
+}
+
+async function abrirSesion(req, user, { sid = crypto.randomUUID(), tfa }) {
+  const refreshToken = generateRefreshToken({ userId: user.id, sid });
+
+  await crearSesion(req.db, {
+    sid,
+    usuarioId: user.id,
+    refreshHash: hashToken(refreshToken),
+    userAgent: req.headers["user-agent"] || "Unknown",
+    ip: getIp(req),
+    expiresAt: new Date(Date.now() + DURACION_SESION),
+  });
+
+  return {
+    accessToken: generateAccessToken({
+      userId: user.id,
+      correo: user.email,
+      sid,
+      tfa,
+    }),
+    refreshToken,
+    user: { correo: user.email, tfaEnabled: tfa },
+  };
 }
 
 // ========================= REGISTER =========================
 export const register = async (req, res) => {
-  const { nombre, apellidoPaterno, apellidoMaterno, correo, contrasena } =
-    req.body;
+  const {
+    nombre,
+    apellidoPaterno,
+    apellidoMaterno,
+    correo,
+    contrasena,
+    aceptaTerminos,
+  } = req.body;
 
-  if (!nombre || !apellidoPaterno || !correo || !contrasena) {
+  if (aceptaTerminos !== true) {
     return res.status(400).json({
       ok: false,
-      mensaje: "Nombre, apellido paterno, correo y contraseña son requeridos.",
+      mensaje:
+        "Debes aceptar el aviso de privacidad y la política de cambios para crear tu cuenta.",
     });
   }
 
@@ -47,123 +104,118 @@ export const register = async (req, res) => {
     });
   }
 
-  const client = await req.db.connect();
-
   try {
-    await client.query("BEGIN");
+    const origen = { correo, ip: getIp(req) };
+    if (await excedeLimite(req.db, "solicitud_registro", origen)) {
+      return demasiadosIntentos(res);
+    }
+    await registrarIntento(req.db, "solicitud_registro", origen);
 
-    const email = String(correo).trim().toLowerCase();
+    const existente = await buscarUsuarioPorCorreo(req.db, correo);
+    if (existente && !estaPendiente(existente)) {
+      return res
+        .status(409)
+        .json({ ok: false, mensaje: "El correo ya está registrado." });
+    }
 
-    const exists = await client.query(
-      `SELECT id FROM seguridad.usuarios WHERE LOWER(email) = $1 LIMIT 1`,
-      [email],
-    );
+    const token = crypto.randomBytes(32).toString("hex");
+    const usuario = await guardarRegistroPendiente(req.db, {
+      usuarioId: existente?.id,
+      correo,
+      passwordHash: await bcrypt.hash(contrasena, 10),
+      nombres: nombre,
+      apellidoPaterno,
+      apellidoMaterno: apellidoMaterno || null,
+      tokenHash: hashToken(token),
+      expira: new Date(Date.now() + 24 * HORA),
+      ip: origen.ip,
+    });
 
-    if (exists.rows.length > 0) {
-      await client.query("ROLLBACK");
-      return res.status(409).json({
+    try {
+      await enviarVerificacionCorreo(usuario.email, token);
+    } catch (error) {
+      console.error("Error enviando verificación de correo:", error);
+      return res.status(502).json({
         ok: false,
-        mensaje: "El correo ya está registrado.",
+        code: "CORREO_NO_ENVIADO",
+        mensaje:
+          "No pudimos enviar el correo de confirmación. Intenta registrarte de nuevo en unos minutos.",
       });
     }
-
-    const roleResult = await client.query(
-      `
-        SELECT id, nombre
-        FROM seguridad.roles_sistema
-        WHERE UPPER(nombre) IN ('CLIENTE_WEB', 'CLIENTE')
-          AND activo = true
-        ORDER BY CASE WHEN UPPER(nombre) = 'CLIENTE_WEB' THEN 0 ELSE 1 END
-        LIMIT 1
-      `,
-    );
-
-    const clienteRole = roleResult.rows[0];
-    if (!clienteRole) {
-      throw new Error(
-        "No existe un rol CLIENTE_WEB activo. Ejecuta primero la migración de cuenta cliente.",
-      );
-    }
-
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash(contrasena, salt);
-
-    const userResult = await client.query(
-      `
-        INSERT INTO seguridad.usuarios (
-          email,
-          password_hash,
-          nombres,
-          apellido_paterno,
-          apellido_materno,
-          rol_id,
-          activo,
-          tfa_enabled
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,true,false)
-        RETURNING id, email, nombres, apellido_paterno, apellido_materno, rol_id
-      `,
-      [
-        email,
-        passwordHash,
-        String(nombre).trim(),
-        String(apellidoPaterno).trim(),
-        apellidoMaterno ? String(apellidoMaterno).trim() : null,
-        clienteRole.id,
-      ],
-    );
-
-    const user = userResult.rows[0];
-
-    const clienteResult = await client.query(
-      `
-        INSERT INTO clientes.clientes (
-          usuario_id,
-          nombres,
-          apellido_paterno,
-          apellido_materno,
-          email,
-          activo
-        )
-        VALUES ($1,$2,$3,$4,$5,true)
-        RETURNING id
-      `,
-      [
-        user.id,
-        user.nombres,
-        user.apellido_paterno,
-        user.apellido_materno,
-        user.email,
-      ],
-    );
-
-    await client.query("COMMIT");
 
     return res.status(201).json({
       ok: true,
-      mensaje: "Usuario registrado exitosamente.",
-      userId: user.id,
-      clienteId: clienteResult.rows[0].id,
-      rol: clienteRole.nombre,
+      requiereVerificacion: true,
+      mensaje: "Te enviamos un correo para confirmar tu cuenta.",
+      userId: usuario.id,
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-
     if (error.code === "23505") {
-      return res.status(409).json({
-        ok: false,
-        mensaje: "El correo ya está registrado.",
-      });
+      return res
+        .status(409)
+        .json({ ok: false, mensaje: "El correo ya está registrado." });
     }
 
     console.error("Error en el registro:", error);
-    return res.status(500).json({
-      ok: false,
-      mensaje: "Error interno del servidor.",
-      detail: error.message,
+    return res
+      .status(500)
+      .json({ ok: false, mensaje: "Error interno del servidor." });
+  }
+};
+
+// ========================= VERIFY EMAIL =========================
+// Pide la contraseña del registro: así, si alguien registró un correo ajeno,
+// la dueña del correo no activa sin querer una cuenta que otra persona controla.
+export const verifyEmail = async (req, res) => {
+  const { token, contrasena } = req.body;
+
+  try {
+    const tokenHash = hashToken(token);
+    const user = await buscarRegistroPendiente(req.db, tokenHash);
+
+    if (!user) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: "El enlace no es válido, ya se usó o caducó.",
+      });
+    }
+
+    const origen = { correo: user.email, ip: getIp(req), usuarioId: user.id };
+    if (await excedeLimite(req.db, "verificacion_fallida", origen)) {
+      return demasiadosIntentos(res);
+    }
+
+    if (!(await bcrypt.compare(contrasena, user.password_hash))) {
+      await registrarIntento(req.db, "verificacion_fallida", origen);
+      return res.status(401).json({
+        ok: false,
+        mensaje:
+          "La contraseña no coincide con la del registro. Si no la recuerdas, regístrate de nuevo.",
+      });
+    }
+
+    if (!(await activarRegistro(req.db, { usuarioId: user.id, tokenHash }))) {
+      return res
+        .status(400)
+        .json({ ok: false, mensaje: "El enlace ya se usó." });
+    }
+
+    return res.json({
+      requires2FA: false,
+      ...(await abrirSesion(req, user, { tfa: false })),
+      mensaje: "Correo confirmado. Tu cuenta está activa.",
     });
-  } finally {
-    client.release();
+  } catch (error) {
+    if (error.code === "PERFIL_VINCULADO") {
+      return res
+        .status(409)
+        .json({ ok: false, code: error.code, mensaje: error.message });
+    }
+
+    console.error("Error al verificar correo:", error);
+    return res
+      .status(500)
+      .json({ ok: false, mensaje: "Error interno del servidor." });
   }
 };
 
@@ -171,70 +223,52 @@ export const register = async (req, res) => {
 export const login = async (req, res) => {
   const { correo, contrasena } = req.body;
 
-  if (!correo || !contrasena) {
-    return res
-      .status(400)
-      .json({ mensaje: "Correo y contraseña son requeridos." });
-  }
-
   try {
-    const email = correo.toLowerCase();
+    const origen = { correo, ip: getIp(req) };
+    if (await excedeLimite(req.db, "login_fallido", origen)) {
+      return demasiadosIntentos(res);
+    }
 
-    const { rows } = await req.db.query(
-      `SELECT id, email, password_hash, tfa_secret, tfa_enabled
-       FROM seguridad.usuarios
-       WHERE email = $1`,
-      [email],
+    const user = await buscarUsuarioPorCorreo(req.db, correo);
+    const ok = await bcrypt.compare(
+      contrasena,
+      user?.password_hash || HASH_INEXISTENTE,
     );
 
-    if (rows.length === 0)
+    if (!user || !ok) {
+      await registrarIntento(req.db, "login_fallido", {
+        ...origen,
+        usuarioId: user?.id,
+      });
       return res.status(401).json({ mensaje: "Credenciales inválidas." });
+    }
 
-    const user = rows[0];
+    if (estaPendiente(user)) {
+      return res.status(403).json({
+        code: "CORREO_NO_VERIFICADO",
+        mensaje:
+          "Confirma tu correo para entrar. Si ya no tienes el enlace, regístrate de nuevo y te enviaremos otro.",
+      });
+    }
 
-    const ok = await bcrypt.compare(contrasena, user.password_hash);
-    if (!ok)
-      return res.status(401).json({ mensaje: "Credenciales inválidas." });
+    if (!user.activo) {
+      return res.status(403).json({
+        code: "CUENTA_INACTIVA",
+        mensaje: "Tu cuenta está desactivada. Comunícate con la boutique.",
+      });
+    }
 
     if (user.tfa_enabled) {
-      const tempToken = generateTempToken({
-        userId: user.id,
-        correo: user.email,
-      });
       return res.json({
         requires2FA: true,
-        tempToken,
+        tempToken: generateTempToken({ userId: user.id, correo: user.email }),
         mensaje: "Credenciales válidas. Se requiere 2FA.",
       });
     }
 
-    const sid = crypto.randomUUID();
-    const refreshToken = generateRefreshToken({ userId: user.id, sid });
-    const refreshHash = hashToken(refreshToken);
-
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    const userAgent = req.headers["user-agent"] || "Unknown";
-    const ip = getIp(req);
-
-    await req.db.query(
-      `INSERT INTO seguridad.user_sessions
-        (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at)
-       VALUES ($1, $2, $3, $4, $5::inet, $6)`,
-      [sid, user.id, refreshHash, userAgent, ip, expiresAt],
-    );
-
-    const accessToken = generateAccessToken({
-      userId: user.id,
-      correo: user.email,
-      sid,
-      tfa: false,
-    });
-
     return res.json({
       requires2FA: false,
-      accessToken,
-      refreshToken,
-      user: { correo: user.email, tfaEnabled: false },
+      ...(await abrirSesion(req, user, { tfa: false })),
       mensaje: "Inicio de sesión exitoso.",
     });
   } catch (e) {
@@ -246,135 +280,90 @@ export const login = async (req, res) => {
 // ========================= 2FA VERIFY (LOGIN) =========================
 export const verifyLogin2FA = async (req, res) => {
   const { tempToken, otpCode } = req.body;
-  if (!tempToken || !otpCode)
-    return res.status(400).json({ mensaje: "Faltan datos." });
+
+  let decoded;
+  try {
+    decoded = verifyTempToken(tempToken);
+  } catch {
+    return res
+      .status(401)
+      .json({ mensaje: "La verificación caducó. Inicia sesión de nuevo." });
+  }
 
   try {
-    const decoded = verifyTempToken(tempToken);
-    const userId = decoded.sub;
-    const correo = decoded.correo;
-
     const { rows } = await req.db.query(
       `SELECT id, email, tfa_secret, tfa_enabled
        FROM seguridad.usuarios
-       WHERE id = $1`,
-      [userId],
+       WHERE id = $1 AND activo = true`,
+      [decoded.sub],
     );
-
-    if (rows.length === 0)
-      return res.status(404).json({ mensaje: "Usuario no encontrado." });
-
     const user = rows[0];
+
+    if (!user)
+      return res.status(401).json({ mensaje: "La cuenta no está disponible." });
     if (!user.tfa_enabled)
       return res.status(400).json({ mensaje: "2FA no está habilitado." });
 
-    const valid = verify2FAToken(user.tfa_secret, otpCode);
-    if (!valid)
+    const origen = { correo: user.email, ip: getIp(req), usuarioId: user.id };
+    if (await excedeLimite(req.db, "codigo_2fa_fallido", origen)) {
+      return demasiadosIntentos(res);
+    }
+
+    if (!verify2FAToken(user.tfa_secret, otpCode)) {
+      await registrarIntento(req.db, "codigo_2fa_fallido", origen);
       return res
         .status(401)
         .json({ success: false, mensaje: "Código 2FA inválido." });
-
-    const sid = crypto.randomUUID();
-    const refreshToken = generateRefreshToken({ userId, sid });
-    const refreshHash = hashToken(refreshToken);
-
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    const userAgent = req.headers["user-agent"] || "Unknown";
-    const ip = getIp(req);
-
-    await req.db.query(
-      `INSERT INTO seguridad.user_sessions
-        (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at)
-       VALUES ($1, $2, $3, $4, $5::inet, $6)`,
-      [sid, userId, refreshHash, userAgent, ip, expiresAt],
-    );
-
-    const accessToken = generateAccessToken({ userId, correo, sid, tfa: true });
+    }
 
     return res.json({
       success: true,
-      accessToken,
-      refreshToken,
-      user: { correo, tfaEnabled: true },
+      ...(await abrirSesion(req, user, { sid: decoded.sid, tfa: true })),
       mensaje: "Inicio de sesión 2FA exitoso.",
     });
   } catch (e) {
+    if (e.code === "23505") {
+      return res
+        .status(401)
+        .json({ mensaje: "Esta verificación ya se usó. Inicia sesión de nuevo." });
+    }
     console.error("Error al verificar 2FA:", e);
-    return res.status(401).json({ mensaje: "Error al verificar 2FA." });
+    return res.status(500).json({ mensaje: "Error al verificar 2FA." });
   }
 };
 
 // ========================= MAGIC LINK =========================
 export const sendMagicLink = async (req, res) => {
   const { correo } = req.body;
-  if (!correo)
-    return res.status(400).json({ mensaje: "Debes ingresar un correo." });
 
   try {
-    const email = correo.toLowerCase();
+    const origen = { correo, ip: getIp(req) };
+    if (await excedeLimite(req.db, "solicitud_enlace_magico", origen)) {
+      return demasiadosIntentos(res);
+    }
 
-    const { rows } = await req.db.query(
-      "SELECT id FROM seguridad.usuarios WHERE email = $1",
-      [email],
-    );
-    if (rows.length === 0)
-      return res.status(404).json({ mensaje: "Usuario no encontrado." });
-
-    const token = jwt.sign({ correo: email }, process.env.JWT_SECRET, {
-      expiresIn: "5m",
-    });
-    const enlace = `${process.env.FRONTEND_URL}/magic-verify/${token}`;
-
-    const transporter = mailTransporter();
-    await transporter.sendMail({
-      from: `Moda Sarita <${process.env.EMAIL_USER}>`,
-      to: email,
-      subject: "🛍️ Tu acceso directo a Moda Sarita",
-      html: `
-      <div style="font-family: 'Manrope', Arial, sans-serif; max-width: 600px; margin: 20px auto; border: 1px solid #eee; border-radius: 16px; overflow: hidden;">
-        <div style="background-color: #f8f6f7; padding: 30px; text-align: center;">
-          <h1 style="color: #221019; margin: 0; font-size: 24px;">Bienvenida de nuevo a</h1>
-          <h2 style="color: #ec1380; margin: 5px 0 0; font-size: 36px; font-weight: 800;">Moda Sarita</h2>
-        </div>
-
-        <div style="padding: 30px 40px; background-color: #ffffff;">
-          <p style="font-size: 18px; color: #221019; margin-top: 0;">Hola,</p>
-          
-          <p style="font-size: 18px; color: #333; line-height: 1.6;">
-            Tu acceso exclusivo está listo. Haz clic en el botón de abajo para ingresar de forma segura a tu cuenta.
-          </p>
-          
-          <div style="text-align: center; margin: 40px 0;">
-            <a href="${enlace}" 
-              style="background-color: #ec1380; 
-                      color: #ffffff; 
-                      padding: 18px 35px; 
-                      text-decoration: none; 
-                      border-radius: 12px; 
-                      font-weight: 700; 
-                      font-size: 18px;
-                      display: inline-block;">
-              Iniciar sesión
-            </a>
-          </div>
-          
-          <p style="font-size: 16px; color: #555; line-height: 1.6;">
-            <strong>⚠️ Importante:</strong> Este enlace es personal e intransferible.
-            <br>
-            Por seguridad, caduca en <strong>5 minutos</strong>.
-          </p>
-        </div>
-
-        <div style="background-color: #f8f6f7; padding: 25px; border-top: 1px solid #eee;">
-          <p style="font-size: 12px; color: #888; margin: 0; text-align: center;">
-            Si no solicitaste este acceso, por favor ignora este mensaje.
-          </p>
-        </div>
-      </div>
-      `,
+    const user = await buscarUsuarioPorCorreo(req.db, correo);
+    await registrarIntento(req.db, "solicitud_enlace_magico", {
+      ...origen,
+      usuarioId: user?.id,
     });
 
-    return res.json({ mensaje: "¡Enlace mágico enviado! Revisa tu correo." });
+    if (user?.activo) {
+      try {
+        await enviarEnlaceMagico(
+          user.email,
+          generateMagicToken({ userId: user.id, correo: user.email }),
+        );
+      } catch (error) {
+        // Se responde igual para no revelar que la cuenta existe.
+        console.error("Error enviando enlace mágico:", error);
+      }
+    }
+
+    return res.json({
+      mensaje:
+        "Si el correo está registrado, recibirás un enlace de acceso en unos minutos.",
+    });
   } catch (e) {
     console.error("Error magic link:", e);
     return res
@@ -384,155 +373,87 @@ export const sendMagicLink = async (req, res) => {
 };
 
 export const verifyMagicLink = async (req, res) => {
-  const { token } = req.body;
-  if (!token)
-    return res.status(400).json({ mensaje: "Token no proporcionado" });
+  const invalido = () =>
+    res.status(401).json({ mensaje: "Enlace inválido, usado o expirado." });
+
+  let decoded;
+  try {
+    decoded = verifyMagicToken(req.body.token);
+  } catch {
+    return invalido();
+  }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const email = decoded.correo;
-
     const { rows } = await req.db.query(
-      "SELECT id, email, tfa_enabled FROM seguridad.usuarios WHERE email = $1",
-      [email.toLowerCase()],
+      `SELECT id, email, tfa_enabled
+       FROM seguridad.usuarios
+       WHERE id = $1 AND email = $2 AND activo = true`,
+      [decoded.sub, decoded.correo],
     );
-
-    if (rows.length === 0)
-      return res.status(404).json({ mensaje: "Usuario no encontrado." });
-
     const user = rows[0];
 
+    // La sesión se crea con el identificador del enlace: si ya existe, se usó.
+    if (!user || (await existeSesion(req.db, decoded.jti))) return invalido();
+
     if (user.tfa_enabled) {
-      const tempToken = generateTempToken({
-        userId: user.id,
-        correo: user.email,
-      });
       return res.json({
         requires2FA: true,
-        tempToken,
+        tempToken: generateTempToken({
+          userId: user.id,
+          correo: user.email,
+          sid: decoded.jti,
+        }),
         mensaje: "Enlace verificado. Se requiere 2FA.",
       });
     }
 
-    const sid = crypto.randomUUID();
-    const refreshToken = generateRefreshToken({ userId: user.id, sid });
-    const refreshHash = hashToken(refreshToken);
-
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await req.db.query(
-      `INSERT INTO seguridad.user_sessions
-        (id, user_id, refresh_token_hash, user_agent, ip_address, expires_at)
-       VALUES ($1, $2, $3, $4, $5::inet, $6)`,
-      [
-        sid,
-        user.id,
-        refreshHash,
-        req.headers["user-agent"] || "Unknown",
-        getIp(req),
-        expiresAt,
-      ],
-    );
-
-    const accessToken = generateAccessToken({
-      userId: user.id,
-      correo: user.email,
-      sid,
-      tfa: false,
-    });
-
     return res.json({
       requires2FA: false,
-      accessToken,
-      refreshToken,
-      user: { correo: user.email, tfaEnabled: false },
+      ...(await abrirSesion(req, user, { sid: decoded.jti, tfa: false })),
       mensaje: "Inicio de sesión exitoso.",
     });
   } catch (e) {
-    return res.status(401).json({ mensaje: "Enlace inválido o expirado." });
+    if (e.code === "23505") return invalido();
+    console.error("Error al verificar enlace mágico:", e);
+    return res.status(500).json({ mensaje: "Error interno del servidor." });
   }
 };
 
 // ========================= PASSWORD RESET =========================
 export const requestPasswordReset = async (req, res) => {
   const { correo } = req.body;
-  if (!correo) return res.status(400).json({ mensaje: "Correo requerido." });
-
-  const generic = {
-    mensaje:
-      "Si el correo está registrado, recibirás un enlace de recuperación.",
-  };
 
   try {
-    const email = correo.toLowerCase();
+    const origen = { correo, ip: getIp(req) };
+    if (await excedeLimite(req.db, "solicitud_recuperacion", origen)) {
+      return demasiadosIntentos(res);
+    }
 
-    const { rows } = await req.db.query(
-      "SELECT id FROM seguridad.usuarios WHERE email = $1",
-      [email],
-    );
-    if (rows.length === 0) return res.json(generic);
-
-    const token = crypto.randomBytes(32).toString("hex");
-    const expireDate = new Date(Date.now() + 60 * 60 * 1000);
-
-    await req.db.query(
-      "UPDATE seguridad.usuarios SET reset_token = $1, reset_expires = $2 WHERE email = $3",
-      [token, expireDate, email],
-    );
-
-    const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${token}`;
-    const transporter = mailTransporter();
-
-    await transporter.sendMail({
-      from: `Moda Sarita <${process.env.EMAIL_USER}>`,
-      to: email,
-      subject: "🔑 Restablecer tu contraseña - Moda Sarita",
-      html: `
-      <div style="font-family: 'Manrope', Arial, sans-serif; max-width: 600px; margin: 20px auto; border: 1px solid #eee; border-radius: 16px; overflow: hidden;">
-        <div style="background-color: #f8f6f7; padding: 30px; text-align: center;">
-          <h1 style="color: #221019; margin: 0; font-size: 24px;">Solicitud de cambio de</h1>
-          <h2 style="color: #ec1380; margin: 5px 0 0; font-size: 36px; font-weight: 800;">Contraseña</h2>
-        </div>
-
-        <div style="padding: 30px 40px; background-color: #ffffff;">
-          <p style="font-size: 18px; color: #221019; margin-top: 0;">Hola,</p>
-          
-          <p style="font-size: 18px; color: #333; line-height: 1.6;">
-            Hemos recibido una solicitud para restablecer la contraseña de tu cuenta en <strong>Moda Sarita</strong>.
-            <br><br>
-            Si fuiste tú, haz clic en el botón de abajo para crear una nueva contraseña segura.
-          </p>
-          
-          <div style="text-align: center; margin: 40px 0;">
-            <a href="${resetLink}" 
-              style="background-color: #ec1380; 
-                      color: #ffffff; 
-                      padding: 18px 35px; 
-                      text-decoration: none; 
-                      border-radius: 12px; 
-                      font-weight: 700; 
-                      font-size: 18px;
-                      display: inline-block;">
-              Cambiar Contraseña
-            </a>
-          </div>
-          
-          <p style="font-size: 16px; color: #555; line-height: 1.6;">
-            <strong>⚠️ Seguridad:</strong> Este enlace expira en <strong>1 hora</strong>.
-            <br>
-            Si no realizaste esta solicitud, tu cuenta sigue segura y no necesitas hacer nada.
-          </p>
-        </div>
-
-        <div style="background-color: #f8f6f7; padding: 25px; border-top: 1px solid #eee;">
-          <p style="font-size: 12px; color: #888; margin: 0; text-align: center;">
-            Enviado automáticamente por el sistema de seguridad de Moda Sarita.
-          </p>
-        </div>
-      </div>
-      `,
+    const user = await buscarUsuarioPorCorreo(req.db, correo);
+    await registrarIntento(req.db, "solicitud_recuperacion", {
+      ...origen,
+      usuarioId: user?.id,
     });
 
-    return res.json(generic);
+    if (user?.activo) {
+      const token = crypto.randomBytes(32).toString("hex");
+      await req.db.query(
+        "UPDATE seguridad.usuarios SET reset_token = $1, reset_expires = $2 WHERE id = $3",
+        [hashToken(token), new Date(Date.now() + HORA), user.id],
+      );
+
+      try {
+        await enviarRecuperacion(user.email, token);
+      } catch (error) {
+        // Se responde igual para no revelar que la cuenta existe.
+        console.error("Error enviando recuperación:", error);
+      }
+    }
+
+    return res.json({
+      mensaje:
+        "Si el correo está registrado, recibirás un enlace de recuperación.",
+    });
   } catch (e) {
     console.error("Error forgot password:", e);
     return res.status(500).json({ mensaje: "Error interno." });
@@ -541,8 +462,6 @@ export const requestPasswordReset = async (req, res) => {
 
 export const resetPassword = async (req, res) => {
   const { token, nuevaContrasena } = req.body;
-  if (!token || !nuevaContrasena)
-    return res.status(400).json({ mensaje: "Faltan datos." });
 
   if (!passwordRegex.test(nuevaContrasena)) {
     return res.status(400).json({
@@ -552,27 +471,20 @@ export const resetPassword = async (req, res) => {
 
   try {
     const { rows } = await req.db.query(
-      "SELECT id FROM seguridad.usuarios WHERE reset_token = $1 AND reset_expires > now()",
-      [token],
+      `UPDATE seguridad.usuarios
+       SET password_hash = $1, reset_token = NULL, reset_expires = NULL
+       WHERE reset_token = $2 AND reset_expires > now() AND activo = true
+       RETURNING id`,
+      [await bcrypt.hash(nuevaContrasena, 10), hashToken(token)],
     );
 
     if (rows.length === 0)
       return res.status(400).json({ mensaje: "Enlace inválido o expirado." });
 
-    const userId = rows[0].id;
-
-    const salt = await bcrypt.genSalt(10);
-    const newHash = await bcrypt.hash(nuevaContrasena, salt);
-
-    await req.db.query(
-      "UPDATE seguridad.usuarios SET password_hash = $1, reset_token = NULL, reset_expires = NULL WHERE id = $2",
-      [newHash, userId],
-    );
-
     // revoca sesiones por seguridad
     await req.db.query(
-      "UPDATE seguridad.user_sessions SET revoked_at = now() WHERE user_id = $1",
-      [userId],
+      "UPDATE seguridad.user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+      [rows[0].id],
     );
 
     return res.json({
@@ -614,11 +526,11 @@ export const refreshSession = async (req, res) => {
       return res.status(403).json({ mensaje: "Sesión expirada." });
 
     const { rows: users } = await req.db.query(
-      "SELECT id, email, tfa_enabled FROM seguridad.usuarios WHERE id = $1",
+      "SELECT id, email, tfa_enabled FROM seguridad.usuarios WHERE id = $1 AND activo = true",
       [userId],
     );
     if (users.length === 0)
-      return res.status(403).json({ mensaje: "Usuario no existe" });
+      return res.status(403).json({ mensaje: "Usuario no existe o inactivo" });
 
     const u = users[0];
     const accessToken = generateAccessToken({
@@ -672,12 +584,6 @@ export const verifySession = (req, res) => {
   return res.json({ ok: true, user: req.user });
 };
 
-function signAccessToken(userId) {
-  return jwt.sign({ sub: userId }, process.env.JWT_SECRET, {
-    expiresIn: "15m",
-  });
-}
-
 // ========================= ME =========================
 export const getMe = async (req, res) => {
   try {
@@ -728,7 +634,6 @@ export const getMe = async (req, res) => {
     return res.status(500).json({
       ok: false,
       mensaje: "Error obteniendo la sesión.",
-      detail: error.message,
     });
   }
 };

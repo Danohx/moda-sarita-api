@@ -3,6 +3,7 @@ import { body, param, validationResult } from "express-validator";
 import {
   setup2FA,
   enable2FA,
+  disable2FA,
   listRoles,
   createRole,
   updateRole,
@@ -46,6 +47,14 @@ router.post(
   body("token").isString().trim().notEmpty(),
   validar,
   enable2FA,
+);
+router.post(
+  "/2fa/disable",
+  requireAuth,
+  body("contrasena").isString().notEmpty(),
+  body("token").isString().trim().notEmpty(),
+  validar,
+  disable2FA,
 );
 router.get(
   "/roles",
@@ -117,7 +126,7 @@ router.post(
   requirePermission("seguridad.empleados.manage"),
   body("nombres").isString().trim().notEmpty(),
   body("apellido_paterno").isString().trim().notEmpty(),
-  body("email").isEmail().normalizeEmail(),
+  body("email").isString().trim().toLowerCase().isEmail(),
   body("rol_id").isInt(),
   body("password_temporal").isString().isLength({ min: 8 }),
   validar,
@@ -127,19 +136,33 @@ router.patch(
   "/empleados/:usuarioId",
   requireAuth,
   requirePermission("seguridad.empleados.manage"),
+  param("usuarioId").isUUID(),
+  body("nombres").optional().isString().trim().isLength({ min: 2 }),
+  body("apellido_paterno").optional().isString().trim().isLength({ min: 2 }),
+  body("apellido_materno").optional({ nullable: true }).isString().trim(),
+  body("email").optional().isString().trim().toLowerCase().isEmail(),
+  body("rol_id").optional().isInt({ min: 1 }),
+  validar,
   patchEmpleado,
 );
 router.patch(
   "/empleados/:usuarioId/status",
   requireAuth,
   requirePermission("seguridad.empleados.manage"),
+  param("usuarioId").isUUID(),
   body("activo").isBoolean(),
   validar,
   patchEmpleadoStatus,
 );
 router.get("/sessions", requireAuth, getMisSesiones);
 router.patch("/sessions/revoke-others", requireAuth, patchRevocarOtrasSesiones);
-router.patch("/sessions/:sessionId/revoke", requireAuth, patchRevocarSesion);
+router.patch(
+  "/sessions/:sessionId/revoke",
+  requireAuth,
+  param("sessionId").isUUID(),
+  validar,
+  patchRevocarSesion,
+);
 router.get("/status", requireAuth, getEstadoSeguridad);
 
 export default router;

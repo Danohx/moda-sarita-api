@@ -39,9 +39,31 @@ export function verifyRefreshToken(token) {
   return jwt.verify(token, process.env.REFRESH_SECRET);
 }
 
-export function generateTempToken({ userId, correo }) {
+// El identificador del enlace (jti) será el id de la sesión que abra. Como ese id
+// es único en user_sessions, el enlace no puede usarse dos veces.
+export function generateMagicToken({ userId, correo }) {
   return jwt.sign(
-    { sub: userId, correo, tfa_pending: true },
+    { sub: userId, correo, uso: "enlace_magico" },
+    process.env.JWT_SECRET,
+    { expiresIn: "5m", jwtid: crypto.randomUUID() },
+  );
+}
+
+export function verifyMagicToken(token) {
+  const decoded = jwt.verify(token, process.env.JWT_SECRET);
+  if (decoded.uso !== "enlace_magico" || !decoded.jti)
+    throw new Error("Token no válido para enlace mágico");
+  return decoded;
+}
+
+// sid reserva el id de la sesión: el token temporal también es de un solo uso.
+export function generateTempToken({
+  userId,
+  correo,
+  sid = crypto.randomUUID(),
+}) {
+  return jwt.sign(
+    { sub: userId, correo, sid, tfa_pending: true },
     process.env.JWT_SECRET,
     { expiresIn: "5m" },
   );
@@ -65,6 +87,17 @@ export function verify2FAToken(secret, token) {
     token,
     window: 1,
   });
+}
+
+export function cabecerasSeguridad(_req, res, next) {
+  res.set({
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+  });
+  if (process.env.NODE_ENV === "production")
+    res.set("Strict-Transport-Security", "max-age=31536000");
+  next();
 }
 
 export async function requireAuth(req, res, next) {
@@ -146,9 +179,9 @@ export async function requireAuth(req, res, next) {
 
     return next();
   } catch (err) {
-    return res
-      .status(401)
-      .json({ message: "No autenticado", detail: err?.message });
+    if (!(err instanceof jwt.JsonWebTokenError))
+      console.error("requireAuth error:", err);
+    return res.status(401).json({ message: "No autenticado" });
   }
 }
 

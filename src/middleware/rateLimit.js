@@ -1,27 +1,21 @@
 import rateLimit from "express-rate-limit";
 
-export const loginLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000,
-  max: 3,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { mensaje: "Demasiados intentos. Espera 5 minutos." },
-});
+// Primera barrera, en memoria y por IP. El límite por cuenta, compartido entre
+// instancias, está en models/acceso.model.js.
+const limitar = (minutos, max) =>
+  rateLimit({
+    windowMs: minutos * 60 * 1000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      msg: "Demasiados intentos. Espera unos minutos y vuelve a intentarlo.",
+    },
+  });
 
-export const magicLinkLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req) => req.body?.correo || req.ip,
-  message: { mensaje: "Límite alcanzado. Espera 10 minutos." },
-});
-
-export const forgotPasswordLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000,
-  max: 3,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req) => req.body?.correo || req.ip,
-  message: { mensaje: "Has superado el límite. Espera 5 minutos." },
-});
+export const loginLimiter = limitar(5, 5);
+export const magicLinkLimiter = limitar(5, 5);
+export const forgotPasswordLimiter = limitar(5, 3);
+export const registerLimiter = limitar(60, 10);
+export const tokenLimiter = limitar(5, 20);

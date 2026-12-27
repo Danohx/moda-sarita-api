@@ -2,6 +2,7 @@
 import cors from "cors";
 
 // RUTAS
+import { cabecerasSeguridad } from "./middleware/seguridad.js";
 import authRoutes from "./routes/auth.routes.js";
 import securityRoutes from "./routes/security.routes.js";
 import suscripcionRoutes from "./routes/suscripcion.routes.js";
@@ -51,6 +52,8 @@ const whitelist = [
   "https://moda-sarita-admin.pages.dev",
 ];
 
+app.disable("x-powered-by");
+app.use(cabecerasSeguridad);
 app.use(express.json());
 
 app.use(
