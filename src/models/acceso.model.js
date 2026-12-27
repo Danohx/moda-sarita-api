@@ -1,7 +1,9 @@
 import crypto from "crypto";
 
 // Los intentos se guardan en la bitácora: así el límite es el mismo en todas
-// las instancias de la API y el administrador puede revisarlos.
+// las instancias de la API y el administrador puede revisarlos. En las solicitudes
+// de enlaces, "cuenta" es más alto que "cuentaIp" para que nadie deje sin enlaces
+// a otra persona con unas pocas peticiones.
 const MODULO = "seguridad.acceso";
 
 const LIMITES = {
@@ -9,8 +11,8 @@ const LIMITES = {
   codigo_2fa_fallido: { minutos: 15, cuentaIp: 5, cuenta: 5, ip: 30 },
   verificacion_fallida: { minutos: 15, cuentaIp: 5, cuenta: 10, ip: 30 },
   solicitud_registro: { minutos: 60, cuentaIp: 5, cuenta: 5, ip: 10 },
-  solicitud_enlace_magico: { minutos: 15, cuentaIp: 3, cuenta: 3, ip: 15 },
-  solicitud_recuperacion: { minutos: 15, cuentaIp: 3, cuenta: 3, ip: 15 },
+  solicitud_enlace_magico: { minutos: 15, cuentaIp: 3, cuenta: 10, ip: 15 },
+  solicitud_recuperacion: { minutos: 15, cuentaIp: 3, cuenta: 10, ip: 15 },
 };
 
 const DESCRIPCIONES = {
@@ -29,9 +31,19 @@ export function huellaCuenta(correo) {
     .digest("hex");
 }
 
-export async function excedeLimite(db, accion, { correo, ip }) {
+// Quien reserva el intento espera a que terminen las reservas de la misma cuenta
+// o IP: sin ese turno, varias peticiones a la vez contarían lo mismo y pasarían.
+async function excedeLimite(client, accion, cuenta, ip) {
   const limite = LIMITES[accion];
-  const { rows } = await db.query(
+
+  for (const clave of [`cuenta:${cuenta}`, `ip:${ip}`]) {
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`${MODULO}:${accion}:${clave}`],
+    );
+  }
+
+  const { rows } = await client.query(
     `
     SELECT
       COUNT(*) FILTER (WHERE metadata->>'cuenta' = $3 AND metadata->>'ip' = $4)::integer AS cuenta_ip,
@@ -42,7 +54,7 @@ export async function excedeLimite(db, accion, { correo, ip }) {
       AND accion = $2
       AND created_at > now() - make_interval(mins => $5)
     `,
-    [MODULO, accion, huellaCuenta(correo), ip, limite.minutos],
+    [MODULO, accion, cuenta, ip, limite.minutos],
   );
 
   const total = rows[0];
@@ -53,24 +65,57 @@ export async function excedeLimite(db, accion, { correo, ip }) {
   );
 }
 
-export async function registrarIntento(
+/**
+ * Registra el intento antes de comprobar la contraseña o el código. Devuelve su
+ * id, o null si ya se alcanzó el límite. Si el intento resulta correcto, hay que
+ * quitarlo con descartarIntento.
+ */
+export async function reservarIntento(
   db,
   accion,
   { correo, ip, usuarioId = null },
 ) {
+  const cuenta = huellaCuenta(correo);
+  const client = await db.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    if (await excedeLimite(client, accion, cuenta, ip)) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const { rows } = await client.query(
+      `
+      INSERT INTO monitoreo.audit_logs
+        (modulo, accion, descripcion, usuario_id, metadata)
+      VALUES ($1, $2, $3, $4, $5::jsonb)
+      RETURNING id
+      `,
+      [
+        MODULO,
+        accion,
+        DESCRIPCIONES[accion],
+        usuarioId,
+        JSON.stringify({ cuenta, ip }),
+      ],
+    );
+
+    await client.query("COMMIT");
+    return rows[0].id;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function descartarIntento(db, intentoId) {
   await db.query(
-    `
-    INSERT INTO monitoreo.audit_logs
-      (modulo, accion, descripcion, usuario_id, metadata)
-    VALUES ($1, $2, $3, $4, $5::jsonb)
-    `,
-    [
-      MODULO,
-      accion,
-      DESCRIPCIONES[accion],
-      usuarioId,
-      JSON.stringify({ cuenta: huellaCuenta(correo), ip }),
-    ],
+    "DELETE FROM monitoreo.audit_logs WHERE id = $1 AND modulo = $2",
+    [intentoId, MODULO],
   );
 }
 

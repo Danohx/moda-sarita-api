@@ -94,7 +94,9 @@ export function cabecerasSeguridad(_req, res, next) {
   res.set({
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    // Con "no-referrer" los formularios servidos por la API llegarían con
+    // "Origin: null" y CORS los rechazaría.
+    "Referrer-Policy": "same-origin",
   });
   if (process.env.NODE_ENV === "production")
     res.set("Strict-Transport-Security", "max-age=31536000");
@@ -116,6 +118,10 @@ export async function requireAuth(req, res, next) {
     if (!token) return res.status(401).json({ message: "No autenticado" });
 
     const payload = jwt.verify(token, process.env.JWT_SECRET);
+
+    // Acredita solo la contraseña: vale para enviar el código, no para entrar.
+    if (payload.tfa_pending)
+      return res.status(401).json({ message: "Falta verificar el código 2FA" });
 
     const userId = payload.sub;
     const sid = payload.sid;

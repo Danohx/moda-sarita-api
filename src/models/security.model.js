@@ -60,16 +60,16 @@ const PERMISOS_ESENCIALES_ADMIN = [
   "seguridad.permisos.manage",
 ];
 
-const PERMISOS_DE_GESTION = PERMISOS_ESENCIALES_ADMIN.filter((p) =>
-  p.endsWith(".manage"),
-);
-
 function esRolSistema(nombre) {
   return ROLES_SISTEMA.includes(normalizeRoleName(nombre));
 }
 
 // Nadie concede un permiso que no tiene; así no puede ampliar su propio acceso.
-function validarConcesion(actor, permisosNuevos) {
+function validarConcesion(
+  actor,
+  permisosNuevos,
+  mensaje = "No puedes conceder permisos que tú no tienes.",
+) {
   if (isAdminRoleName(actor?.rol)) return;
 
   const propios = new Set(actor?.permisos || []);
@@ -77,7 +77,7 @@ function validarConcesion(actor, permisosNuevos) {
 
   if (faltantes.length > 0) {
     throw appError(
-      "No puedes conceder permisos que tú no tienes.",
+      mensaje,
       "PERMISOS_NO_CONCEDIBLES",
       403,
       { faltantes },
@@ -86,7 +86,7 @@ function validarConcesion(actor, permisosNuevos) {
 }
 
 // Solo un administrador gestiona cuentas administrativas, y nadie gestiona una
-// cuenta con permisos de seguridad superiores a los suyos.
+// cuenta con permisos que él no tiene: podría crearla o quedarse con ella.
 async function validarGestionDeRol(client, actor, { id, nombre }) {
   if (isAdminRoleName(actor?.rol)) return;
 
@@ -98,18 +98,10 @@ async function validarGestionDeRol(client, actor, { id, nombre }) {
     );
   }
 
-  const { rows } = await client.query(
-    `
-    SELECT permiso_slug
-    FROM seguridad.permisos_por_rol
-    WHERE rol_id = $1
-      AND permiso_slug = ANY($2::varchar[])
-    `,
-    [id, PERMISOS_DE_GESTION],
-  );
   validarConcesion(
     actor,
-    rows.map((row) => row.permiso_slug),
+    await obtenerPermisosRol(client, id),
+    "No puedes gestionar cuentas con permisos que tú no tienes.",
   );
 }
 
@@ -153,7 +145,13 @@ async function obtenerEmpleadoAdminPorId(client, empleadoId) {
   return rows[0] || null;
 }
 
+// El turno dura hasta el final de la transacción: sin él, dos administradores que
+// se desactivan entre sí a la vez se contarían mutuamente como activos.
 async function contarAdminsActivosExcluyendo(client, empleadoId) {
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('seguridad.administradores', 0))",
+  );
+
   const { rows } = await client.query(
     `
     SELECT COUNT(*)::integer AS total

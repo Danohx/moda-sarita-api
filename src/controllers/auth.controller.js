@@ -17,11 +17,11 @@ import {
   buscarRegistroPendiente,
   buscarUsuarioPorCorreo,
   crearSesion,
+  descartarIntento,
   estaPendiente,
-  excedeLimite,
   existeSesion,
   guardarRegistroPendiente,
-  registrarIntento,
+  reservarIntento,
 } from "../models/acceso.model.js";
 import {
   enviarEnlaceMagico,
@@ -122,10 +122,9 @@ export const register = async (req, res) => {
 
   try {
     const origen = { correo, ip: getIp(req) };
-    if (await excedeLimite(req.db, "solicitud_registro", origen)) {
+    if (!(await reservarIntento(req.db, "solicitud_registro", origen))) {
       return demasiadosIntentos(res);
     }
-    await registrarIntento(req.db, "solicitud_registro", origen);
 
     const existente = await buscarUsuarioPorCorreo(req.db, correo);
     if (existente && !estaPendiente(existente)) {
@@ -197,18 +196,17 @@ export const verifyEmail = async (req, res) => {
     }
 
     const origen = { correo: user.email, ip: getIp(req), usuarioId: user.id };
-    if (await excedeLimite(req.db, "verificacion_fallida", origen)) {
-      return demasiadosIntentos(res);
-    }
+    const intento = await reservarIntento(req.db, "verificacion_fallida", origen);
+    if (!intento) return demasiadosIntentos(res);
 
     if (!(await bcrypt.compare(contrasena, user.password_hash))) {
-      await registrarIntento(req.db, "verificacion_fallida", origen);
       return res.status(401).json({
         ok: false,
         mensaje:
           "La contraseña no coincide con la del registro. Si no la recuerdas, regístrate de nuevo.",
       });
     }
+    await descartarIntento(req.db, intento);
 
     if (!(await activarRegistro(req.db, { usuarioId: user.id, tokenHash }))) {
       return res
@@ -240,24 +238,23 @@ export const login = async (req, res) => {
   const { correo, contrasena } = req.body;
 
   try {
-    const origen = { correo, ip: getIp(req) };
-    if (await excedeLimite(req.db, "login_fallido", origen)) {
-      return demasiadosIntentos(res);
-    }
-
     const user = await buscarUsuarioPorCorreo(req.db, correo);
+    const intento = await reservarIntento(req.db, "login_fallido", {
+      correo,
+      ip: getIp(req),
+      usuarioId: user?.id,
+    });
+    if (!intento) return demasiadosIntentos(res);
+
     const ok = await bcrypt.compare(
       contrasena,
       user?.password_hash || HASH_INEXISTENTE,
     );
 
     if (!user || !ok) {
-      await registrarIntento(req.db, "login_fallido", {
-        ...origen,
-        usuarioId: user?.id,
-      });
       return res.status(401).json({ mensaje: "Credenciales inválidas." });
     }
+    await descartarIntento(req.db, intento);
 
     if (estaPendiente(user)) {
       return res.status(403).json({
@@ -321,16 +318,15 @@ export const verifyLogin2FA = async (req, res) => {
       return res.status(400).json({ mensaje: "2FA no está habilitado." });
 
     const origen = { correo: user.email, ip: getIp(req), usuarioId: user.id };
-    if (await excedeLimite(req.db, "codigo_2fa_fallido", origen)) {
-      return demasiadosIntentos(res);
-    }
+    const intento = await reservarIntento(req.db, "codigo_2fa_fallido", origen);
+    if (!intento) return demasiadosIntentos(res);
 
     if (!verify2FAToken(user.tfa_secret, otpCode)) {
-      await registrarIntento(req.db, "codigo_2fa_fallido", origen);
       return res
         .status(401)
         .json({ success: false, mensaje: "Código 2FA inválido." });
     }
+    await descartarIntento(req.db, intento);
 
     return res.json({
       success: true,
@@ -353,16 +349,13 @@ export const sendMagicLink = async (req, res) => {
   const { correo } = req.body;
 
   try {
-    const origen = { correo, ip: getIp(req) };
-    if (await excedeLimite(req.db, "solicitud_enlace_magico", origen)) {
-      return demasiadosIntentos(res);
-    }
-
     const user = await buscarUsuarioPorCorreo(req.db, correo);
-    await registrarIntento(req.db, "solicitud_enlace_magico", {
-      ...origen,
+    const intento = await reservarIntento(req.db, "solicitud_enlace_magico", {
+      correo,
+      ip: getIp(req),
       usuarioId: user?.id,
     });
+    if (!intento) return demasiadosIntentos(res);
 
     if (user?.activo) {
       try {
@@ -440,16 +433,13 @@ export const requestPasswordReset = async (req, res) => {
   const { correo } = req.body;
 
   try {
-    const origen = { correo, ip: getIp(req) };
-    if (await excedeLimite(req.db, "solicitud_recuperacion", origen)) {
-      return demasiadosIntentos(res);
-    }
-
     const user = await buscarUsuarioPorCorreo(req.db, correo);
-    await registrarIntento(req.db, "solicitud_recuperacion", {
-      ...origen,
+    const intento = await reservarIntento(req.db, "solicitud_recuperacion", {
+      correo,
+      ip: getIp(req),
       usuarioId: user?.id,
     });
+    if (!intento) return demasiadosIntentos(res);
 
     if (user?.activo) {
       const token = crypto.randomBytes(32).toString("hex");

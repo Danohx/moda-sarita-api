@@ -11,6 +11,7 @@ const APP_POR_ORIGEN = {
 
 const OTROS_ORIGENES = [
   "http://localhost:3000",
+  "https://api.moda-sarita.com",
   "https://moda-sarita-api.vercel.app",
 ];
 

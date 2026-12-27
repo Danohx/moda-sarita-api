@@ -27,7 +27,7 @@ import {
   revocarOtrasSesionesUsuario,
   obtenerEstadoSeguridadUsuario,
 } from "../models/security.model.js";
-import { excedeLimite, registrarIntento } from "../models/acceso.model.js";
+import { descartarIntento, reservarIntento } from "../models/acceso.model.js";
 
 const passwordRegex =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.#_-])[A-Za-z\d@$!%*?&.#_-]{8,}$/;
@@ -162,7 +162,8 @@ export const disable2FA = async (req, res) => {
 
     const origen = { correo: user.email, ip: req.ip, usuarioId: user.id };
 
-    if (await excedeLimite(req.db, "codigo_2fa_fallido", origen)) {
+    const intento = await reservarIntento(req.db, "codigo_2fa_fallido", origen);
+    if (!intento) {
       return res.status(429).json({
         ok: false,
         code: "DEMASIADOS_INTENTOS",
@@ -176,13 +177,13 @@ export const disable2FA = async (req, res) => {
 
     // 400 y no 401: la sesión es válida y el front no debe intentar renovarla.
     if (!valido) {
-      await registrarIntento(req.db, "codigo_2fa_fallido", origen);
       return res.status(400).json({
         ok: false,
         mensaje: "La contraseña o el código no son correctos.",
       });
     }
 
+    await descartarIntento(req.db, intento);
     await deshabilitar2FAUsuario(req.db, user.id);
 
     return res.json({ ok: true, mensaje: "2FA desactivado." });

@@ -91,11 +91,42 @@ describe("empleados, roles y permisos", { skip }, () => {
     assert.equal(r.status, 403);
   });
 
-  test("un gestor sí administra empleados comunes", async () => {
-    const r = await e.pedir("POST", "/security/empleados", {
-      token: tGestor, body: empleado(await e.idRol("EMPLEADO")),
+  test("un gestor administra cuentas cuyos permisos también tiene", async () => {
+    const rol = await e.crearRol(["panel.admin.access"]);
+    const alta = await e.pedir("POST", "/security/empleados", {
+      token: tGestor, body: empleado(rol.id),
     });
-    assert.equal(r.status, 201);
+    assert.equal(alta.status, 201);
+
+    const cuenta = await e.crearUsuario({ rolId: rol.id });
+    const bloqueo = await e.pedir("PATCH", `/security/empleados/${cuenta.id}/status`, {
+      token: tGestor, body: { activo: false },
+    });
+    assert.equal(bloqueo.status, 200);
+  });
+
+  test("un gestor no crea, asigna ni toca cuentas con más permisos que él", async () => {
+    const superior = await e.crearRol(["panel.admin.access", "reportes.financiero.view"]);
+    const comun = await e.crearRol(["panel.admin.access"]);
+    const cuentaSuperior = await e.crearUsuario({ rolId: superior.id });
+    const cuentaComun = await e.crearUsuario({ rolId: comun.id });
+
+    const alta = await e.pedir("POST", "/security/empleados", {
+      token: tGestor, body: empleado(superior.id),
+    });
+    const ascenso = await e.pedir("PATCH", `/security/empleados/${cuentaComun.id}`, {
+      token: tGestor, body: { rol_id: superior.id },
+    });
+    const correo = await e.pedir("PATCH", `/security/empleados/${cuentaSuperior.id}`, {
+      token: tGestor, body: { email: e.correoNuevo() },
+    });
+    const bloqueo = await e.pedir("PATCH", `/security/empleados/${cuentaSuperior.id}/status`, {
+      token: tGestor, body: { activo: false },
+    });
+    assert.deepEqual(
+      [alta, ascenso, correo, bloqueo].map((r) => r.status),
+      [403, 403, 403, 403],
+    );
   });
 
   test("no se conceden permisos que no se tienen", async () => {

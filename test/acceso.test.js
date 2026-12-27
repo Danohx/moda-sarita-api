@@ -214,6 +214,59 @@ describe("acceso y sesiones", { skip }, () => {
       assert.equal(r.status, 429);
     });
 
+    test("los códigos 2FA enviados a la vez no superan el límite", async () => {
+      const u = await e.crearUsuario({ tfaSecret: speakeasy.generateSecret().base32 });
+      const { body } = await e.pedir("POST", "/auth/login", {
+        body: { correo: u.email, contrasena: e.PASSWORD },
+      });
+      const respuestas = await Promise.all(
+        Array.from({ length: 15 }, () =>
+          e.pedir("POST", "/auth/2fa-verify", {
+            body: { tempToken: body.tempToken, otpCode: "000000" },
+          }),
+        ),
+      );
+      assert.equal(respuestas.filter((r) => r.status === 401).length, 5);
+      assert.equal(respuestas.filter((r) => r.status === 429).length, 10);
+    });
+
+    test("los accesos correctos no gastan intentos", async () => {
+      const secret = speakeasy.generateSecret().base32;
+      const u = await e.crearUsuario({ tfaSecret: secret });
+      for (let i = 0; i < 7; i++) {
+        const { body } = await e.pedir("POST", "/auth/login", {
+          body: { correo: u.email, contrasena: e.PASSWORD },
+        });
+        const r = await e.pedir("POST", "/auth/2fa-verify", {
+          body: {
+            tempToken: body.tempToken,
+            otpCode: speakeasy.totp({ secret, encoding: "base32" }),
+          },
+        });
+        assert.equal(r.status, 200);
+      }
+      const { rows } = await e.query(
+        "SELECT count(*)::int AS n FROM monitoreo.audit_logs WHERE modulo = 'seguridad.acceso' AND usuario_id = $1",
+        [u.id],
+      );
+      assert.equal(rows[0].n, 0);
+    });
+
+    test("el token temporal de 2FA nunca sirve como token de acceso", async () => {
+      const secret = speakeasy.generateSecret().base32;
+      const u = await e.crearUsuario({ tfaSecret: secret });
+      const { body } = await e.pedir("POST", "/auth/login", {
+        body: { correo: u.email, contrasena: e.PASSWORD },
+      });
+      const otpCode = speakeasy.totp({ secret, encoding: "base32" });
+      const verificado = await e.pedir("POST", "/auth/2fa-verify", {
+        body: { tempToken: body.tempToken, otpCode },
+      });
+      assert.equal(verificado.status, 200);
+      const r = await e.pedir("GET", "/auth/me", { token: body.tempToken });
+      assert.equal(r.status, 401);
+    });
+
     test("no renueva la sesión de una cuenta bloqueada", async () => {
       const u = await e.crearUsuario();
       const s = await e.entrar(u.email);
@@ -289,6 +342,19 @@ describe("acceso y sesiones", { skip }, () => {
       assert.equal(login.status, 200);
     });
 
+    test("otra persona no bloquea los enlaces de una clienta con pocas peticiones", async () => {
+      const u = await e.crearUsuario({ rol: "CLIENTE_WEB" });
+      for (const ruta of ["/auth/forgot-password", "/auth/magic-link"]) {
+        const ip = e.ipNueva();
+        const ajenas = [];
+        for (let i = 0; i < 4; i++)
+          ajenas.push((await e.pedir("POST", ruta, { body: { correo: u.email }, ip })).status);
+        assert.deepEqual(ajenas, [200, 200, 200, 429]);
+        const propia = await e.pedir("POST", ruta, { body: { correo: u.email } });
+        assert.equal(propia.status, 200);
+      }
+    });
+
     test("no envía enlaces a cuentas bloqueadas", async () => {
       const u = await e.crearUsuario({ activo: false });
       const r = await e.pedir("POST", "/auth/forgot-password", { body: { correo: u.email } });
@@ -302,6 +368,13 @@ describe("acceso y sesiones", { skip }, () => {
     const { accessToken } = await e.entrar(u.email);
     const r = await e.pedir("GET", "/auth/rbac-test", { token: accessToken });
     assert.equal(r.status, 404);
+  });
+
+  test("un formulario servido por la API puede enviarse a la propia API", async () => {
+    const r = await e.pedir("GET", "/auth/me", { origen: "https://api.moda-sarita.com" });
+    // Con "no-referrer" el navegador manda "Origin: null" y CORS lo rechaza.
+    assert.equal(r.headers.get("referrer-policy"), "same-origin");
+    assert.equal(r.status, 401);
   });
 
   test("la API envía cabeceras de seguridad", async () => {
