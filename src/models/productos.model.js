@@ -119,7 +119,6 @@ export async function getProductoPublicById(db, id) {
       activo,
       maneja_variantes,
       categoria_id,
-      proveedor_id,
       categoria_nombre,
       precio_desde,
       precio_hasta,

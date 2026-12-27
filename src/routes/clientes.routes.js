@@ -14,7 +14,6 @@ import {
   postDireccion,
   patchDireccionPrincipal,
   deleteDireccionById,
-  postAbonoCredito,
   getClienteMovimientosCredito,
   patchClientePuedeApartar,
 } from "../controllers/clientes.controller.js";
@@ -45,11 +44,6 @@ router.get(
   "/:id/movimientos-credito",
   requireAnyPermission("credito.view", "credito.read"),
   getClienteMovimientosCredito,
-);
-router.post(
-  "/:id/abonos",
-  requirePermission("credito.payments.create"),
-  postAbonoCredito,
 );
 router.post(
   "/:id/direcciones",

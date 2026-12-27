@@ -5,6 +5,39 @@ import {
   setProveedorStatus,
 } from "../models/proveedores.model.js";
 
+const EMAIL_VALIDO = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Devuelve los campos presentes ya limpios, o el mensaje del primer error.
+function leerProveedor(body, { parcial = false } = {}) {
+  const datos = {};
+
+  for (const campo of [
+    "empresa",
+    "telefono",
+    "nombre_contacto",
+    "email",
+    "direccion",
+  ]) {
+    if (body?.[campo] === undefined) continue;
+    datos[campo] = String(body[campo] ?? "").trim() || null;
+  }
+
+  const validar = (campo) => !parcial || datos[campo] !== undefined;
+
+  if (validar("empresa") && (datos.empresa ?? "").length < 2) {
+    return { error: "empresa es requerida (mínimo 2 caracteres)" };
+  }
+  if (validar("telefono") && (datos.telefono ?? "").length < 6) {
+    return { error: "telefono es requerido (mínimo 6 caracteres)" };
+  }
+  if (datos.email && !EMAIL_VALIDO.test(datos.email)) {
+    return { error: "El correo no es válido" };
+  }
+
+  if (datos.email) datos.email = datos.email.toLowerCase();
+  return { datos };
+}
+
 export async function getProveedores(req, res) {
   try {
     const q = req.query.q ? String(req.query.q).trim() : null;
@@ -25,29 +58,10 @@ export async function getProveedores(req, res) {
 
 export async function postProveedor(req, res) {
   try {
-    const {
-      empresa,
-      telefono,
-      nombre_contacto = null,
-      email = null,
-      direccion = null,
-    } = req.body || {};
-    if (!empresa || String(empresa).trim().length < 2) {
-      return res
-        .status(400)
-        .json({ ok: false, msg: "empresa es requerida (mínimo 2 caracteres)" });
-    }
-    if (!telefono || String(telefono).trim().length < 6) {
-      return res.status(400).json({ ok: false, msg: "telefono es requerido" });
-    }
+    const { datos, error } = leerProveedor(req.body);
+    if (error) return res.status(400).json({ ok: false, msg: error });
 
-    const created = await createProveedor(req.db, {
-      empresa: String(empresa).trim(),
-      telefono: String(telefono).trim(),
-      nombre_contacto,
-      email,
-      direccion,
-    });
+    const created = await createProveedor(req.db, datos);
 
     return res.status(201).json({ ok: true, data: created });
   } catch (err) {
@@ -73,7 +87,10 @@ export async function patchProveedor(req, res) {
     if (!Number.isFinite(id))
       return res.status(400).json({ ok: false, msg: "id inválido" });
 
-    const updated = await updateProveedor(req.db, id, req.body || {});
+    const { datos, error } = leerProveedor(req.body, { parcial: true });
+    if (error) return res.status(400).json({ ok: false, msg: error });
+
+    const updated = await updateProveedor(req.db, id, datos);
     if (!updated)
       return res
         .status(404)

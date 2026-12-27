@@ -1,21 +1,22 @@
 import {
   crearVentaPOS,
   cancelarVentaPOS,
+  validarCuponPOS,
   abrirCorte,
-  getCorteAbierto,
   cerrarCorte,
-  getCorteById,
   getHistorialCortes,
   listarHistorialVentas,
   getVentaHistorialDetalle,
 } from "../models/ventas.model.js";
-import { getConfigPOS } from "../services/configuracion.service.js";
+import { obtenerCorteActualDetallado } from "../models/corteCaja.model.js";
+import {
+  getConfigApartados,
+  getConfigPOS,
+} from "../services/configuracion.service.js";
+import { responderErrorPedido } from "../utils/errorPedido.util.js";
 import {
   getPedidoDetalleAdmin,
   crearApartado,
-  registrarAbonoApartado,
-  liquidarApartado,
-  cancelarApartado,
 } from "../models/pedidos.model.js";
 import { generarTicketPedidoPdfStream } from "../utils/pdf/ticketPedido.pdf.js";
 import { getConfigTicket } from "../services/configuracion.service.js";
@@ -96,6 +97,7 @@ export async function postVentaPOS(req, res) {
       NOT_FOUND: 404,
       STOCK: 409,
       CONFLICT: 409,
+      CASH_CUT_REQUIRED: 409,
       CREDIT_NOT_ELIGIBLE: 422,
       P0001: 400,
       "22P02": 400,
@@ -105,7 +107,8 @@ export async function postVentaPOS(req, res) {
       CREDIT_RECONCILIATION: 500,
     };
 
-    const status = statusByCode[err.code] || 500;
+    // Los errores de cupón ya traen su estado HTTP.
+    const status = err.status || statusByCode[err.code] || 500;
 
     return res.status(status).json({
       ok: false,
@@ -211,135 +214,48 @@ export async function postCancelarVentaPOS(req, res) {
 }
 export async function postApartado(req, res) {
   try {
-    const vendedor_id = req.user.id;
     const payload = req.body || {};
 
     const out = await crearApartado(req.db, {
       ...payload,
-      vendedor_id,
+      vendedor_id: req.user.id,
     });
 
     return res.status(201).json({ ok: true, data: out });
   } catch (err) {
-    console.error("postApartado error:", err);
-    if (err.code === "FORBIDDEN") {
-      return res.status(403).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "VALIDATION") {
-      return res.status(400).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "NOT_FOUND") {
-      return res.status(404).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "STOCK") {
-      return res.status(409).json({ ok: false, msg: err.message });
-    }
+    return responderErrorPedido(res, err, "Error creando apartado");
+  }
+}
+
+/** Reglas que el mostrador necesita conocer antes de cobrar o apartar. */
+export async function getConfiguracionMostrador(req, res) {
+  try {
+    const [pos, apartados] = await Promise.all([
+      getConfigPOS(req.db),
+      getConfigApartados(req.db),
+    ]);
+    return res.json({ ok: true, data: { pos, apartados } });
+  } catch (err) {
+    console.error("getConfiguracionMostrador error:", err);
     return res
       .status(500)
-      .json({ ok: false, msg: "Error creando apartado", detail: err.message });
+      .json({ ok: false, msg: "Error consultando la configuración de venta" });
   }
 }
 
-export async function postAbono(req, res) {
+export async function postValidarCuponPOS(req, res) {
   try {
-    const pedido_id = String(req.params.id);
-    const { monto, metodo_pago, referencia_externa = null } = req.body || {};
-
-    const out = await registrarAbonoApartado(req.db, pedido_id, {
-      monto,
-      metodo: String(metodo_pago || "").trim().toUpperCase(),
-      referencia_externa,
-      usuario_id: req.user?.id ?? null,
-    });
-
-    return res.status(201).json({
-      ok: true,
-      data: out.detalle,
-      pago_generado: out.pago_generado,
-    });
+    const data = await validarCuponPOS(req.db, req.body || {});
+    return res.json({ ok: true, data });
   } catch (err) {
-    console.error("postAbono error:", err);
-    if (err.code === "VALIDATION") {
-      return res.status(400).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "NOT_FOUND") {
-      return res.status(404).json({ ok: false, msg: err.message });
-    }
-    return res
-      .status(500)
-      .json({ ok: false, msg: "Error registrando abono", detail: err.message });
-  }
-}
-
-export async function postLiquidar(req, res) {
-  try {
-    const pedido_id = String(req.params.id);
-    const vendedor_id = req.user.id;
-    const { metodo_pago, referencia_externa = null } = req.body || {};
-
-    const out = await liquidarApartado(req.db, pedido_id, {
-      metodo: String(metodo_pago || "").trim().toUpperCase(),
-      referencia_externa,
-      usuario_id: vendedor_id,
-    });
-
-    return res.json({
-      ok: true,
-      data: out.detalle,
-      pago_generado: out.pago_generado,
-    });
-  } catch (err) {
-    console.error("postLiquidar error:", err);
-    if (err.code === "VALIDATION") {
-      return res.status(400).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "NOT_FOUND") {
-      return res.status(404).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "STOCK") {
-      return res.status(409).json({ ok: false, msg: err.message });
-    }
-    return res.status(500).json({
-      ok: false,
-      msg: "Error liquidando apartado",
-      detail: err.message,
-    });
-  }
-}
-
-export async function postCancelar(req, res) {
-  try {
-    const pedido_id = String(req.params.id);
-    const vendedor_id = req.user.id;
-    const { motivo = "Cancelado" } = req.body || {};
-
-    const out = await cancelarApartado(req.db, pedido_id, {
-      motivo_cancelacion: motivo,
-      usuario_id: vendedor_id,
-      reembolso: { modo: "NINGUNO" },
-    });
-
-    return res.json({ ok: true, data: out.detalle });
-  } catch (err) {
-    console.error("postCancelar error:", err);
-    if (err.code === "VALIDATION") {
-      return res.status(400).json({ ok: false, msg: err.message });
-    }
-    if (err.code === "NOT_FOUND") {
-      return res.status(404).json({ ok: false, msg: err.message });
-    }
-    return res.status(500).json({
-      ok: false,
-      msg: "Error cancelando apartado",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error validando el cupón");
   }
 }
 
 export async function postAbrirCorte(req, res) {
   try {
     const usuario_id = req.user.id;
-    const actual = await getCorteAbierto(req.db, { usuario_id });
+    const actual = await obtenerCorteActualDetallado(req.db, usuario_id);
 
     if (actual) {
       return res
@@ -388,19 +304,6 @@ export async function postAbrirCorte(req, res) {
     return res
       .status(500)
       .json({ ok: false, msg: "Error abriendo corte", detail: err.message });
-  }
-}
-
-export async function getCorteActual(req, res) {
-  try {
-    const usuario_id = req.user.id;
-    const out = await getCorteAbierto(req.db, { usuario_id });
-    return res.json({ ok: true, data: out });
-  } catch (err) {
-    console.error("getCorteActual error:", err);
-    return res
-      .status(500)
-      .json({ ok: false, msg: "Error consultando corte", detail: err.message });
   }
 }
 
@@ -464,32 +367,6 @@ export async function getHistorial(req, res) {
     return res.status(500).json({
       ok: false,
       msg: "Error consultando el historial de cortes",
-      detail: err.message,
-    });
-  }
-}
-
-export async function getCorteDetalle(req, res) {
-  try {
-    const corte_id = Number(req.params.id);
-
-    if (!Number.isFinite(corte_id)) {
-      return res.status(400).json({ ok: false, msg: "ID de corte inválido" });
-    }
-
-    const out = await getCorteById(req.db, corte_id);
-
-    return res.json({ ok: true, data: out });
-  } catch (err) {
-    console.error("getCorteDetalle error:", err);
-
-    if (err.code === "NOT_FOUND") {
-      return res.status(404).json({ ok: false, msg: err.message });
-    }
-
-    return res.status(500).json({
-      ok: false,
-      msg: "Error consultando el detalle del corte",
       detail: err.message,
     });
   }

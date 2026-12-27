@@ -3,6 +3,8 @@ import {
   crearCreditoEnTransaccion,
   obtenerParametrosCredito,
 } from "./credito.model.js";
+import { calcularCupon } from "./checkout.model.js";
+import { enriquecerCorte, exigirCorteAbierto } from "./corteCaja.model.js";
 import { calcularPlanCredito } from "../services/credito.service.js";
 import {
   normalizeStockItems,
@@ -47,29 +49,6 @@ function toInt(value, fallback) {
   return Number.isInteger(n) ? n : fallback;
 }
 
-async function getVarianteForUpdate(client, varianteId) {
-  const { rows } = await client.query(
-    `
-    SELECT
-      v.id,
-      v.producto_id,
-      v.sku,
-      v.precio_venta,
-      v.precio_costo,
-      v.stock_fisico,
-      v.stock_apartado,
-      v.stock_minimo,
-      v.activo
-    FROM inventario.variantes_producto v
-    WHERE v.id = $1
-    FOR UPDATE
-    `,
-    [varianteId],
-  );
-
-  return rows[0] || null;
-}
-
 async function getMetodoPagoPOS(client, metodo) {
   const { rows } = await client.query(
     `
@@ -99,7 +78,7 @@ export async function crearVentaPOS(
     items,
     descuento = 0,
     costo_envio = 0,
-    cupon_id = null,
+    cupon_codigo = null,
     metodo_pago,
     referencia_externa = null,
     credito = null,
@@ -147,7 +126,7 @@ export async function crearVentaPOS(
         items,
         descuento,
         costo_envio,
-        cupon_id,
+        cupon_codigo,
         metodo_pago: metodoPagoFinal,
       referencia_externa,
       credito,
@@ -254,22 +233,11 @@ export async function crearVentaPOS(
     }
 
     if (config.requerirCorteAbierto) {
-      const corteRes = await client.query(
-        `
-          SELECT id
-          FROM ventas.corte_caja
-          WHERE usuario_id = $1
-            AND fin_turno IS NULL
-          LIMIT 1
-        `,
-        [vendedor_id],
+      await exigirCorteAbierto(
+        client,
+        vendedor_id,
+        "Debes abrir turno/corte antes de vender.",
       );
-
-      if (corteRes.rows.length === 0) {
-        const error = new Error("Debes abrir turno/corte antes de vender.");
-        error.code = "VALIDATION";
-        throw error;
-      }
     }
 
     const metodoPagoConfig = await getMetodoPagoPOS(client, metodoPagoFinal);
@@ -358,17 +326,11 @@ export async function crearVentaPOS(
         0,
       ),
     );
-    const descNum = toMoney(descuento || 0);
+    const descuentoManual = toMoney(descuento || 0);
     const envioNum = toMoney(costo_envio || 0);
 
-    if (descNum < 0) {
+    if (descuentoManual < 0) {
       const error = new Error("El descuento no puede ser negativo.");
-      error.code = "VALIDATION";
-      throw error;
-    }
-
-    if (descNum > subtotal) {
-      const error = new Error("El descuento no puede exceder el subtotal.");
       error.code = "VALIDATION";
       throw error;
     }
@@ -377,7 +339,7 @@ export async function crearVentaPOS(
       subtotal * (Number(config.descuentoManualMaximoPercent || 0) / 100),
     );
 
-    if (descNum > descuentoMaximo) {
+    if (descuentoManual > descuentoMaximo) {
       const error = new Error(
         `El descuento excede el máximo permitido (${config.descuentoManualMaximoPercent}%).`,
       );
@@ -385,6 +347,26 @@ export async function crearVentaPOS(
       throw error;
     }
 
+    const cupon = await calcularCupon(
+      client,
+      cupon_codigo,
+      subtotal,
+      cliente_id,
+      { canal: "POS" },
+    );
+
+    if (cupon.cupon_id && descuentoManual > 0 && !cupon.acumulable) {
+      const error = new Error(
+        "Este cupón no se puede combinar con un descuento manual.",
+      );
+      error.code = "VALIDATION";
+      throw error;
+    }
+
+    const descNum = Math.min(
+      toMoney(descuentoManual + cupon.descuento),
+      subtotal,
+    );
     const total = toMoney(subtotal - descNum + envioNum);
 
     if (total <= 0) {
@@ -435,7 +417,7 @@ export async function crearVentaPOS(
         descNum,
         envioNum,
         total,
-        cupon_id,
+        cupon.cupon_id,
         metodoPagoFinal,
         idempotencyKey,
         idempotencyHash,
@@ -571,503 +553,52 @@ export async function crearVentaPOS(
     client.release();
   }
 }
-export async function crearApartado(
+/** Calcula el descuento de un cupón sobre el carrito, sin registrar nada. */
+export async function validarCuponPOS(
   db,
-  {
-    cliente_id,
-    vendedor_id,
-    items,
-    fecha_limite_apartado,
-    anticipo,
-    metodo_pago,
-    tipo = "APARTADO",
-  },
+  { codigo, items, cliente_id = null },
 ) {
-  if (!cliente_id) {
-    const e = new Error("cliente_id requerido para apartado");
-    e.code = "VALIDATION";
-    throw e;
+  if (!String(codigo || "").trim()) {
+    const error = new Error("Escribe el código del cupón.");
+    error.code = "VALIDATION";
+    throw error;
   }
 
-  if (!Array.isArray(items) || items.length === 0) {
-    const e = new Error("items requerido");
-    e.code = "VALIDATION";
-    throw e;
-  }
-
-  const client = await db.connect();
-
-  try {
-    await client.query("BEGIN");
-
-    const clienteRes = await client.query(
-      `
-      SELECT id, puede_apartar
-      FROM clientes.clientes
-      WHERE id = $1
-      FOR UPDATE
-      `,
-      [cliente_id],
-    );
-
-    const cliente = clienteRes.rows[0];
-
-    if (!cliente) {
-      const e = new Error("Cliente no encontrado");
-      e.code = "NOT_FOUND";
-      throw e;
-    }
-
-    if (!cliente.puede_apartar) {
-      const e = new Error("El cliente no está autorizado para apartados");
-      e.code = "FORBIDDEN";
-      throw e;
-    }
-
-    const normalizedItems = [];
-
-    for (const it of items) {
-      const varianteId = String(it.variante_id || "");
-      const cantidad = Number(it.cantidad);
-
-      if (!varianteId || !Number.isInteger(cantidad) || cantidad <= 0) {
-        const e = new Error("Cada item requiere variante_id y cantidad > 0");
-        e.code = "VALIDATION";
-        throw e;
-      }
-
-      const v = await getVarianteForUpdate(client, varianteId);
-
-      if (!v) {
-        const e = new Error(`Variante no encontrada: ${varianteId}`);
-        e.code = "NOT_FOUND";
-        throw e;
-      }
-
-      if (!v.activo) {
-        const e = new Error(`La variante ${varianteId} está inactiva`);
-        e.code = "VALIDATION";
-        throw e;
-      }
-
-      const disponible = Number(v.stock_fisico) - Number(v.stock_apartado);
-
-      if (disponible < cantidad) {
-        const e = new Error(
-          `Stock insuficiente en variante ${varianteId}. Disponible=${disponible}`,
-        );
-        e.code = "STOCK";
-        throw e;
-      }
-
-      const precio_unitario =
-        it.precio_unitario !== undefined && it.precio_unitario !== null
-          ? toMoney(it.precio_unitario)
-          : toMoney(v.precio_venta);
-
-      normalizedItems.push({
-        variante_id: varianteId,
-        cantidad,
-        precio_unitario,
-      });
-    }
-
-    let subtotal = 0;
-    for (const it of normalizedItems) {
-      subtotal += toMoney(it.precio_unitario * it.cantidad);
-    }
-
-    const total = toMoney(subtotal);
-    const anticipoNum = toMoney(anticipo ?? 0);
-
-    if (anticipoNum < 0) {
-      const e = new Error("El anticipo no puede ser negativo");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (anticipoNum > total) {
-      const e = new Error("El anticipo no puede ser mayor al total");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (anticipoNum > 0 && !metodo_pago) {
-      const e = new Error("metodo_pago requerido cuando hay anticipo");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    const pRes = await client.query(
-      `
-      INSERT INTO ventas.pedidos
-        (cliente_id, vendedor_id, tipo, estado, subtotal, descuento, costo_envio, total, fecha_limite_apartado)
-      VALUES
-        ($1, $2, $3, $4, $5, 0, 0, $6, $7)
-      RETURNING *
-      `,
-      [
-        cliente_id,
-        vendedor_id,
-        tipo,
-        "ACTIVO",
-        subtotal,
-        total,
-        fecha_limite_apartado || null,
-      ],
-    );
-
-    const pedido = pRes.rows[0];
-
-    for (const it of normalizedItems) {
-      await client.query(
-        `
-        INSERT INTO ventas.detalles_pedido
-          (pedido_id, variante_id, cantidad, precio_unitario)
-        VALUES
-          ($1, $2, $3, $4)
-        `,
-        [pedido.id, it.variante_id, it.cantidad, it.precio_unitario],
-      );
-
-      await client.query(
-        `
-        UPDATE inventario.variantes_producto
-        SET stock_apartado = stock_apartado + $2,
-            updated_at = now()
-        WHERE id = $1
-        `,
-        [it.variante_id, it.cantidad],
-      );
-    }
-
-    if (anticipoNum > 0) {
-      await client.query(
-        `
-        INSERT INTO ventas.pagos (pedido_id, monto, metodo)
-        VALUES ($1, $2, $3)
-        `,
-        [pedido.id, anticipoNum, metodo_pago],
-      );
-    }
-
-    await client.query("COMMIT");
-    return pedido;
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
-export async function abonarApartado(
-  db,
-  { pedido_id, monto, metodo_pago, referencia_externa = null },
-) {
-  const m = toMoney(monto);
-
-  if (m <= 0) {
-    const e = new Error("monto debe ser > 0");
-    e.code = "VALIDATION";
-    throw e;
-  }
-
-  if (!metodo_pago) {
-    const e = new Error("metodo_pago requerido");
-    e.code = "VALIDATION";
-    throw e;
-  }
-
-  const { rows: pRows } = await db.query(
+  const compactItems = normalizeStockItems(items);
+  const { rows } = await db.query(
     `
-    SELECT id, total, tipo, estado
-    FROM ventas.pedidos
-    WHERE id = $1
+      SELECT id, precio_venta
+      FROM inventario.variantes_producto
+      WHERE id = ANY($1::uuid[]) AND activo = true
     `,
-    [pedido_id],
+    [compactItems.map((item) => item.variante_id)],
+  );
+  const precios = new Map(
+    rows.map((row) => [String(row.id), Number(row.precio_venta)]),
   );
 
-  if (pRows.length === 0) {
-    const e = new Error("Pedido no encontrado");
-    e.code = "NOT_FOUND";
-    throw e;
+  if (precios.size !== compactItems.length) {
+    const error = new Error("Uno de los productos ya no está disponible.");
+    error.code = "VALIDATION";
+    throw error;
   }
 
-  const pedido = pRows[0];
-
-  if (pedido.tipo !== "APARTADO") {
-    const e = new Error("El pedido no es un apartado");
-    e.code = "VALIDATION";
-    throw e;
-  }
-
-  if (pedido.estado === "CANCELADO" || pedido.estado === "PAGADO") {
-    const e = new Error(
-      "No se puede abonar a un apartado cancelado o liquidado",
-    );
-    e.code = "VALIDATION";
-    throw e;
-  }
-
-  await db.query(
-    `
-    INSERT INTO ventas.pagos (pedido_id, monto, metodo, referencia_externa)
-    VALUES ($1,$2,$3,$4)
-    `,
-    [pedido_id, m, metodo_pago, referencia_externa],
+  const subtotal = toMoney(
+    compactItems.reduce(
+      (sum, item) => sum + precios.get(item.variante_id) * item.cantidad,
+      0,
+    ),
   );
-
-  const { rows: sRows } = await db.query(
-    `SELECT COALESCE(SUM(monto),0) AS pagado FROM ventas.pagos WHERE pedido_id = $1`,
-    [pedido_id],
-  );
+  const cupon = await calcularCupon(db, codigo, subtotal, cliente_id, {
+    canal: "POS",
+  });
 
   return {
-    pedido_id,
-    pagado: toMoney(sRows[0].pagado),
-    total: toMoney(pedido.total),
-    saldo: toMoney(toMoney(pedido.total) - toMoney(sRows[0].pagado)),
+    codigo: cupon.codigo,
+    acumulable: cupon.acumulable,
+    subtotal,
+    descuento: cupon.descuento,
   };
-}
-
-export async function liquidarApartado(
-  db,
-  { pedido_id, vendedor_id, metodo_pago, referencia_externa = null },
-) {
-  const client = await db.connect();
-
-  try {
-    await client.query("BEGIN");
-
-    const { rows: pRows } = await client.query(
-      `
-      SELECT id, total, tipo, estado
-      FROM ventas.pedidos
-      WHERE id = $1
-      FOR UPDATE
-      `,
-      [pedido_id],
-    );
-
-    if (pRows.length === 0) {
-      const e = new Error("Pedido no encontrado");
-      e.code = "NOT_FOUND";
-      throw e;
-    }
-
-    const pedido = pRows[0];
-
-    if (pedido.tipo !== "APARTADO") {
-      const e = new Error("El pedido no es un apartado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (pedido.estado === "CANCELADO") {
-      const e = new Error("El apartado está cancelado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (pedido.estado === "PAGADO") {
-      const e = new Error("El apartado ya fue liquidado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    const total = toMoney(pedido.total);
-
-    const { rows: sRows } = await client.query(
-      `SELECT COALESCE(SUM(monto),0) AS pagado FROM ventas.pagos WHERE pedido_id = $1`,
-      [pedido_id],
-    );
-
-    const pagado = toMoney(sRows[0].pagado);
-    const saldo = toMoney(total - pagado);
-
-    if (saldo > 0) {
-      if (!metodo_pago) {
-        const e = new Error("metodo_pago requerido para liquidar saldo");
-        e.code = "VALIDATION";
-        throw e;
-      }
-
-      await client.query(
-        `
-        INSERT INTO ventas.pagos (pedido_id, monto, metodo, referencia_externa)
-        VALUES ($1,$2,$3,$4)
-        `,
-        [pedido_id, saldo, metodo_pago, referencia_externa],
-      );
-    }
-
-    const { rows: dets } = await client.query(
-      `
-      SELECT variante_id, producto_id, cantidad
-      FROM ventas.detalles_pedido
-      WHERE pedido_id = $1
-      `,
-      [pedido_id],
-    );
-
-    for (const d of dets) {
-      const v = await getVarianteForUpdate(client, d.variante_id);
-
-      if (!v) {
-        const e = new Error(`Variante no encontrada: ${d.variante_id}`);
-        e.code = "NOT_FOUND";
-        throw e;
-      }
-
-      if (Number(v.stock_apartado) < Number(d.cantidad)) {
-        const e = new Error(
-          `Stock apartado insuficiente en variante ${d.variante_id}`,
-        );
-        e.code = "STOCK";
-        throw e;
-      }
-
-      if (Number(v.stock_fisico) < Number(d.cantidad)) {
-        const e = new Error(
-          `Stock físico insuficiente en variante ${d.variante_id}`,
-        );
-        e.code = "STOCK";
-        throw e;
-      }
-
-      await client.query(
-        `
-        UPDATE inventario.variantes_producto
-        SET stock_apartado = stock_apartado - $2,
-            stock_fisico = stock_fisico - $2,
-            updated_at = now()
-        WHERE id = $1
-        `,
-        [d.variante_id, d.cantidad],
-      );
-
-      await client.query(
-        `
-        INSERT INTO inventario.movimientos (variante_id, usuario_id, cantidad, motivo, tipo)
-        VALUES ($1,$2,$3,$4,'SALIDA')
-        `,
-        [
-          d.variante_id,
-          vendedor_id,
-          -Math.abs(d.cantidad),
-          `LIQUIDACIÓN APARTADO ${pedido_id}`,
-        ],
-      );
-    }
-
-    const p2 = await client.query(
-      `UPDATE ventas.pedidos SET estado = 'PAGADO' WHERE id = $1 RETURNING *`,
-      [pedido_id],
-    );
-
-    await client.query("COMMIT");
-    return p2.rows[0];
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
-export async function cancelarApartado(
-  db,
-  { pedido_id, vendedor_id, motivo = "CANCELADO" },
-) {
-  const client = await db.connect();
-
-  try {
-    await client.query("BEGIN");
-
-    const { rows: pRows } = await client.query(
-      `
-      SELECT id, tipo, estado
-      FROM ventas.pedidos
-      WHERE id = $1
-      FOR UPDATE
-      `,
-      [pedido_id],
-    );
-
-    if (pRows.length === 0) {
-      const e = new Error("Pedido no encontrado");
-      e.code = "NOT_FOUND";
-      throw e;
-    }
-
-    const pedido = pRows[0];
-
-    if (pedido.tipo !== "APARTADO") {
-      const e = new Error("El pedido no es un apartado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (pedido.estado === "CANCELADO") {
-      const e = new Error("El apartado ya está cancelado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    if (pedido.estado === "PAGADO") {
-      const e = new Error("No se puede cancelar un apartado liquidado");
-      e.code = "VALIDATION";
-      throw e;
-    }
-
-    const { rows: dets } = await client.query(
-      `
-      SELECT variante_id, cantidad
-      FROM ventas.detalles_pedido
-      WHERE pedido_id = $1
-      `,
-      [pedido_id],
-    );
-
-    for (const d of dets) {
-      const v = await getVarianteForUpdate(client, d.variante_id);
-
-      if (!v) {
-        const e = new Error(`Variante no encontrada: ${d.variante_id}`);
-        e.code = "NOT_FOUND";
-        throw e;
-      }
-
-      await client.query(
-        `
-        UPDATE inventario.variantes_producto
-        SET stock_apartado = GREATEST(stock_apartado - $2, 0),
-            updated_at = now()
-        WHERE id = $1
-        `,
-        [d.variante_id, d.cantidad],
-      );
-    }
-
-    const { rows } = await client.query(
-      `
-      UPDATE ventas.pedidos
-      SET estado = 'CANCELADO'
-      WHERE id = $1
-      RETURNING *
-      `,
-      [pedido_id],
-    );
-
-    await client.query("COMMIT");
-    return rows[0] || null;
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
 }
 
 export async function cancelarVentaPOS(
@@ -1097,26 +628,11 @@ export async function cancelarVentaPOS(
       usuario_id ? String(usuario_id) : "",
     ]);
 
-    const { rows: corteRows } = await client.query(
-      `
-        SELECT id
-        FROM ventas.corte_caja
-        WHERE usuario_id = $1::uuid
-          AND fin_turno IS NULL
-        ORDER BY inicio_turno DESC
-        LIMIT 1
-        FOR SHARE
-      `,
-      [usuario_id],
+    await exigirCorteAbierto(
+      client,
+      usuario_id,
+      "Debes tener un corte de caja abierto para registrar una devolución POS.",
     );
-
-    if (!corteRows[0]) {
-      const error = new Error(
-        "Debes tener un corte de caja abierto para registrar una devolución POS.",
-      );
-      error.code = "CASH_CUT_REQUIRED";
-      throw error;
-    }
 
     const { rows: pedidoRows } = await client.query(
       `
@@ -1366,85 +882,6 @@ export async function cancelarVentaPOS(
   }
 }
 
-async function getDesgloseMetodosCorte(
-  client,
-  { usuario_id, inicio_turno, fin_turno = null },
-) {
-  const { rows } = await client.query(
-    `
-    WITH pagos_turno AS (
-      SELECT
-        pg.metodo::text AS codigo,
-        COALESCE(SUM(CASE WHEN pg.concepto::text LIKE 'REEMBOLSO%' THEN -ABS(pg.monto) ELSE pg.monto END), 0)::numeric(10,2) AS total,
-        COUNT(*)::int AS operaciones
-      FROM ventas.pagos pg
-      LEFT JOIN ventas.pedidos pe ON pe.id = pg.pedido_id
-      WHERE pg.estado = 'CONFIRMADO'
-        AND COALESCE(pg.usuario_id, pe.vendedor_id) = $1
-        AND pg.fecha_pago >= $2
-        AND ($3::timestamptz IS NULL OR pg.fecha_pago <= $3)
-      GROUP BY pg.metodo::text
-    ),
-    metodos AS (
-      SELECT
-        mp.codigo::text AS codigo,
-        mp.nombre,
-        mp.orden,
-        mp.activo_pos,
-        mp.permite_cambio,
-        mp.es_credito
-      FROM configuracion.metodos_pago mp
-      WHERE mp.activo_pos = true
-    )
-    SELECT
-      COALESCE(m.codigo, p.codigo) AS codigo,
-      COALESCE(m.nombre, INITCAP(REPLACE(p.codigo, '_', ' '))) AS nombre,
-      COALESCE(p.total, 0)::numeric(10,2) AS total,
-      COALESCE(p.operaciones, 0)::int AS operaciones,
-      CASE
-        WHEN COALESCE(m.codigo, p.codigo) = 'EFECTIVO'
-          OR COALESCE(m.permite_cambio, false) = true
-        THEN true
-        ELSE false
-      END AS afecta_caja,
-      COALESCE(m.permite_cambio, false) AS permite_cambio,
-      COALESCE(m.es_credito, false) AS es_credito,
-      COALESCE(m.activo_pos, false) AS activo_pos
-    FROM metodos m
-    FULL OUTER JOIN pagos_turno p ON p.codigo = m.codigo
-    WHERE COALESCE(m.activo_pos, false) = true
-       OR COALESCE(p.total, 0) > 0
-    ORDER BY
-      COALESCE(m.orden, 999),
-      COALESCE(m.nombre, p.codigo);
-    `,
-    [usuario_id, inicio_turno, fin_turno],
-  );
-
-  const metodos = rows.map((row) => ({
-    codigo: row.codigo,
-    nombre: row.nombre,
-    total: Number(row.total || 0),
-    operaciones: Number(row.operaciones || 0),
-    afecta_caja: row.afecta_caja === true,
-    permite_cambio: row.permite_cambio === true,
-    es_credito: row.es_credito === true,
-    activo_pos: row.activo_pos === true,
-  }));
-
-  const totalCaja = metodos
-    .filter((m) => m.afecta_caja)
-    .reduce((acc, m) => acc + m.total, 0);
-
-  const totalPagos = metodos.reduce((acc, m) => acc + m.total, 0);
-
-  return {
-    metodos,
-    total_caja: Number(totalCaja.toFixed(2)),
-    total_pagos: Number(totalPagos.toFixed(2)),
-  };
-}
-
 export async function abrirCorte(db, { usuario_id, fondo_inicial = 0 }) {
   const fondoInicialNum = toMoney(fondo_inicial);
 
@@ -1466,73 +903,6 @@ export async function abrirCorte(db, { usuario_id, fondo_inicial = 0 }) {
   );
 
   return rows[0];
-}
-
-export async function getCorteAbierto(db, { usuario_id }) {
-  const client = await db.connect();
-
-  try {
-    const { rows } = await client.query(
-      `
-      SELECT
-        c.*,
-        COALESCE(u.nombres, 'Usuario') || ' ' || COALESCE(u.apellido_paterno, '') AS usuario_nombre
-      FROM ventas.corte_caja c
-      LEFT JOIN seguridad.usuarios u ON c.usuario_id = u.id
-      WHERE c.usuario_id = $1
-        AND c.fin_turno IS NULL
-      ORDER BY c.inicio_turno DESC
-      LIMIT 1
-      `,
-      [usuario_id],
-    );
-
-    if (rows.length === 0) {
-      return null;
-    }
-
-    const corte = rows[0];
-
-    const desglose = await getDesgloseMetodosCorte(client, {
-      usuario_id,
-      inicio_turno: corte.inicio_turno,
-      fin_turno: null,
-    });
-
-    const fondoInicial = toMoney(corte.fondo_inicial ?? 0);
-    const efectivoEsperado = toMoney(fondoInicial + desglose.total_caja);
-
-    const totalTarjeta = desglose.metodos
-      .filter((m) => String(m.codigo).includes("TARJETA"))
-      .reduce((acc, m) => acc + m.total, 0);
-
-    const totalTransferencia =
-      desglose.metodos.find((m) => m.codigo === "TRANSFERENCIA")?.total ?? 0;
-
-    return {
-      ...corte,
-      usuario_nombre: corte.usuario_nombre,
-
-      desglose_metodos: desglose.metodos,
-
-      totales_metodos: {
-        total_caja: desglose.total_caja,
-        total_pagos: desglose.total_pagos,
-        efectivo_esperado: efectivoEsperado,
-      },
-
-      resumen: {
-        fondo_inicial: fondoInicial,
-        total_efectivo: desglose.total_caja,
-        total_tarjeta: toMoney(totalTarjeta),
-        total_transferencia: toMoney(totalTransferencia),
-        total_pagos: desglose.total_pagos,
-        efectivo_esperado: efectivoEsperado,
-      },
-    };
-  } finally {
-    client.release();
-  }
 }
 
 export async function cerrarCorte(
@@ -1577,21 +947,9 @@ export async function cerrarCorte(
       throw e;
     }
 
-    const desglose = await getDesgloseMetodosCorte(client, {
-      usuario_id,
-      inicio_turno: corte.inicio_turno,
-      fin_turno: null,
-    });
-
-    const fondoInicial = toMoney(corte.fondo_inicial ?? 0);
-    const total_sistema = toMoney(fondoInicial + desglose.total_caja);
-
-    const totalTarjeta = desglose.metodos
-      .filter((m) => String(m.codigo).includes("TARJETA"))
-      .reduce((acc, m) => acc + m.total, 0);
-
-    const totalTransferencia =
-      desglose.metodos.find((m) => m.codigo === "TRANSFERENCIA")?.total ?? 0;
+    // Mismo cálculo que ve el cajero en pantalla antes de cerrar.
+    const detalle = await enriquecerCorte(client, corte);
+    const total_sistema = detalle.resumen.efectivo_esperado;
 
     const out = await client.query(
       `
@@ -1624,24 +982,7 @@ export async function cerrarCorte(
 
     await client.query("COMMIT");
 
-    return {
-      ...corteCerrado,
-      usuario_nombre,
-      desglose_metodos: desglose.metodos,
-      totales_metodos: {
-        total_caja: desglose.total_caja,
-        total_pagos: desglose.total_pagos,
-        efectivo_esperado: total_sistema,
-      },
-      resumen: {
-        fondo_inicial: fondoInicial,
-        total_efectivo: desglose.total_caja,
-        total_tarjeta: toMoney(totalTarjeta),
-        total_transferencia: toMoney(totalTransferencia),
-        total_pagos: desglose.total_pagos,
-        efectivo_esperado: total_sistema,
-      },
-    };
+    return { ...detalle, ...corteCerrado, usuario_nombre };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -1668,69 +1009,6 @@ export async function getHistorialCortes(db) {
   `);
 
   return rows;
-}
-
-export async function getCorteById(db, corte_id) {
-  const { rows } = await db.query(
-    `
-    SELECT 
-      c.id,
-      c.usuario_id,
-      c.inicio_turno,
-      c.fin_turno,
-      c.fondo_inicial,
-      c.total_sistema,
-      c.total_real,
-      c.observaciones,
-      COALESCE(u.nombres, 'Usuario') || ' ' || COALESCE(u.apellido_paterno, '') AS usuario_nombre
-    FROM ventas.corte_caja c
-    LEFT JOIN seguridad.usuarios u ON c.usuario_id = u.id
-    WHERE c.id = $1
-    `,
-    [corte_id],
-  );
-
-  if (rows.length === 0) {
-    const e = new Error("Corte no encontrado");
-    e.code = "NOT_FOUND";
-    throw e;
-  }
-
-  const corte = rows[0];
-
-  const desglose = await getDesgloseMetodosCorte(db, {
-    usuario_id: corte.usuario_id,
-    inicio_turno: corte.inicio_turno,
-    fin_turno: corte.fin_turno,
-  });
-
-  const fondoInicial = toMoney(corte.fondo_inicial ?? 0);
-  const efectivoEsperado = toMoney(fondoInicial + desglose.total_caja);
-
-  const totalTarjeta = desglose.metodos
-    .filter((m) => String(m.codigo).includes("TARJETA"))
-    .reduce((acc, m) => acc + m.total, 0);
-
-  const totalTransferencia =
-    desglose.metodos.find((m) => m.codigo === "TRANSFERENCIA")?.total ?? 0;
-
-  return {
-    ...corte,
-    desglose_metodos: desglose.metodos,
-    totales_metodos: {
-      total_caja: desglose.total_caja,
-      total_pagos: desglose.total_pagos,
-      efectivo_esperado: efectivoEsperado,
-    },
-    resumen: {
-      fondo_inicial: fondoInicial,
-      total_efectivo: desglose.total_caja,
-      total_tarjeta: toMoney(totalTarjeta),
-      total_transferencia: toMoney(totalTransferencia),
-      total_pagos: desglose.total_pagos,
-      efectivo_esperado: efectivoEsperado,
-    },
-  };
 }
 
 export async function listarHistorialVentas(

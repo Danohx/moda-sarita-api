@@ -9,13 +9,10 @@ import {
   postVentaPOS,
   postCancelarVentaPOS,
   postApartado,
-  postAbono,
-  postLiquidar,
-  postCancelar,
+  getConfiguracionMostrador,
+  postValidarCuponPOS,
   postAbrirCorte,
-  getCorteActual,
   postCerrarCorte,
-  getCorteDetalle,
   getHistorial,
   getVentaTicketPdf,
   getHistorialVentasPOS,
@@ -41,6 +38,21 @@ router.post(
   requireAnyPermission("ventas.pos.create", "ventas.pedidos.create"),
   requireCreditPermissionWhenNeeded,
   postVentaPOS,
+);
+router.get(
+  "/configuracion",
+  requireAnyPermission(
+    "ventas.pos.create",
+    "ventas.pedidos.create",
+    "ventas.pedidos.read",
+    "ventas.apartados.read",
+  ),
+  getConfiguracionMostrador,
+);
+router.post(
+  "/pos/cupon",
+  requireAnyPermission("ventas.pos.create", "ventas.pedidos.create"),
+  postValidarCuponPOS,
 );
 router.post(
   "/pos/:id/cancelar",
@@ -69,40 +81,14 @@ router.post(
   postApartado,
 );
 router.post(
-  "/apartados/:id/abonos",
-  requireAnyPermission("ventas.apartados.abono", "ventas.pedidos.update"),
-  postAbono,
-);
-router.post(
-  "/apartados/:id/liquidar",
-  requireAnyPermission("ventas.apartados.liquidar", "ventas.pedidos.update"),
-  postLiquidar,
-);
-router.post(
-  "/apartados/:id/cancelar",
-  requireAnyPermission("ventas.apartados.cancel", "ventas.pedidos.cancel"),
-  postCancelar,
-);
-
-router.post(
   "/corte/abrir",
   requirePermission("ventas.corte_caja.create"),
   postAbrirCorte,
 );
 router.get(
-  "/corte/actual",
-  requirePermission("ventas.corte_caja.read"),
-  getCorteActual,
-);
-router.get(
   "/corte/historial",
   requireAnyPermission("ventas.corte_caja.history", "ventas.corte_caja.read"),
   getHistorial,
-);
-router.get(
-  "/corte/:id",
-  requireAnyPermission("ventas.corte_caja.history", "ventas.corte_caja.read"),
-  getCorteDetalle,
 );
 router.post(
   "/corte/:id/cerrar",

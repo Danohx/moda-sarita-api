@@ -156,15 +156,6 @@ export async function getClienteMovimientosCredito(req, res) {
   }
 }
 
-export async function postAbonoCredito(req, res) {
-  return res.status(410).json({
-    ok: false,
-    code: "CREDIT_LEGACY_ENDPOINT_DISABLED",
-    msg: "Este endpoint fue retirado. Registra el abono sobre un crédito específico.",
-    endpoint_nuevo: "/api/creditos/:creditoId/abonos",
-  });
-}
-
 export async function postDireccion(req, res) {
   try {
     const clienteId = String(req.params.id);

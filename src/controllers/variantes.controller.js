@@ -10,6 +10,7 @@ import {
 import {
   getParametroBool,
   getParametroNumber,
+  resolverMotivoAjuste,
 } from "../services/configuracion.service.js";
 
 function toNumberOrNull(v) {
@@ -60,7 +61,7 @@ export async function patchVarianteStock(req, res) {
 
     const varianteId = String(req.params.id);
     const cantidad = toIntOrNull(req.body?.cantidad);
-    const motivo = req.body?.motivo ? String(req.body.motivo).trim() : "";
+    const motivo = await resolverMotivoAjuste(req.db, req.body?.motivo);
 
     if (cantidad === null || cantidad === 0) {
       return res
@@ -68,7 +69,7 @@ export async function patchVarianteStock(req, res) {
         .json({ ok: false, msg: "cantidad debe ser entero distinto de 0" });
     }
 
-    if (!motivo || motivo.length < 3) {
+    if (!motivo) {
       return res
         .status(400)
         .json({ ok: false, msg: "motivo es requerido (mínimo 3 caracteres)" });
