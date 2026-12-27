@@ -48,6 +48,7 @@ function statusForError(error) {
       return 404;
     case "FORBIDDEN":
       return 403;
+    case "CASH_CUT_REQUIRED":
     case "CONFLICT":
     case "STOCK":
     case "23505":
@@ -390,9 +391,11 @@ export async function postRechazarTransferenciaCredito(req, res) {
 export async function postCancelarCredito(req, res) {
   try {
     const creditoId = validarCreditoId(req.params.creditoId);
-    const { motivo } = validarMotivoCancelacionCredito(req.body || {});
+    const { motivo, reembolsar, reembolso } = validarMotivoCancelacionCredito(req.body || {});
     const data = await cancelarCredito(req.db, creditoId, {
       motivo,
+      reembolsar,
+      reembolso,
       usuarioId: req.user?.id ?? null,
     });
 
@@ -406,6 +409,8 @@ export async function postCancelarCredito(req, res) {
         cliente_id: data.cliente_id,
         pedido_id: data.pedido_id,
         motivo,
+        monto_pagado: data.monto_pagado ?? 0,
+        monto_reembolsado: data.monto_reembolsado ?? 0,
       },
     });
 

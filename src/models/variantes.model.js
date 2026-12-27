@@ -133,7 +133,6 @@ export async function listVariantesByProductoPublic(db, productoId) {
       sku,
       codigo_barras,
       precio_venta,
-      precio_costo,
       stock_fisico,
       stock_apartado,
       stock_minimo,

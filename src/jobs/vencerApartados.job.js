@@ -1,7 +1,7 @@
 // src/jobs/vencerApartados.job.js
 import cron from "node-cron";
 import { poolInterno } from "../config/db.js";
-import { vencerApartadosExpirados } from "../models/pedidos.model.js";
+import { procesarVencimientosPedidos } from "../services/vencimientosPedidos.service.js";
 
 let running = false;
 
@@ -14,10 +14,10 @@ export async function ejecutarVencimientoApartados() {
   running = true;
 
   try {
-    const result = await vencerApartadosExpirados(poolInterno);
+    const result = await procesarVencimientosPedidos(poolInterno);
 
     console.log(
-      `✅ Vencimiento de apartados ejecutado. Vencidos: ${result.vencidos}`,
+      `✅ Vencimientos ejecutados. Apartados: ${result.apartados.vencidos}. Pedidos web: ${result.pedidos_web.cancelados}.`,
     );
   } catch (error) {
     console.error("❌ Error ejecutando vencimiento de apartados:", error);

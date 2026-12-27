@@ -1,3 +1,5 @@
+import { normalizarUbicacion } from "../services/zonasEntrega.service.js";
+
 function validationError(message, code = "VALIDATION") {
   const error = new Error(message);
   error.code = code;
@@ -230,7 +232,7 @@ export async function listDireccionesTienda(db, usuarioId) {
     const customer = await ensureClienteForUser(client, usuarioId);
     const { rows } = await client.query(
       `
-        SELECT *
+        SELECT *, latitud::float8 AS latitud, longitud::float8 AS longitud
         FROM clientes.direcciones
         WHERE cliente_id = $1::uuid
         ORDER BY es_principal DESC, id DESC
@@ -249,6 +251,7 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
     const estado = normalizeText(payload.estado, { required: true, field: "Estado" });
     const codigoPostal = normalizeText(payload.codigo_postal, { required: true, field: "Código postal" });
     const principalRequested = Boolean(payload.es_principal);
+    const ubicacion = normalizarUbicacion(payload.latitud, payload.longitud);
 
     const { rows: countRows } = await client.query(
       `SELECT count(*)::int AS total FROM clientes.direcciones WHERE cliente_id = $1::uuid`,
@@ -267,9 +270,10 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
       `
         INSERT INTO clientes.direcciones (
           cliente_id, calle, numero_exterior, numero_interior, colonia,
-          ciudad, estado, codigo_postal, referencias, es_principal
+          ciudad, estado, codigo_postal, referencias, es_principal,
+          latitud, longitud
         )
-        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING *
       `,
       [
@@ -283,8 +287,26 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
         codigoPostal,
         normalizeText(payload.referencias),
         shouldBePrincipal,
+        ubicacion?.latitud ?? null,
+        ubicacion?.longitud ?? null,
       ],
     );
+    return rows[0];
+  });
+}
+
+export async function setUbicacionDireccionTienda(db, usuarioId, direccionId, payload = {}) {
+  const ubicacion = normalizarUbicacion(payload.latitud, payload.longitud);
+  if (!ubicacion) throw validationError("Marca tu domicilio en el mapa.");
+
+  return withTransaction(db, async (client) => {
+    const customer = await ensureClienteForUser(client, usuarioId);
+    const { rows } = await client.query(
+      `UPDATE clientes.direcciones SET latitud = $3, longitud = $4
+       WHERE id = $1::uuid AND cliente_id = $2::uuid RETURNING *`,
+      [direccionId, customer.id, ubicacion.latitud, ubicacion.longitud],
+    );
+    if (!rows[0]) throw validationError("Dirección no encontrada.", "NOT_FOUND");
     return rows[0];
   });
 }
@@ -757,103 +779,5 @@ export async function cancelPedidoWebCliente(db, usuarioId, pedidoId, motivo) {
     );
 
     return getPedidoDetalleByCliente(client, pedidoId, customer.id);
-  });
-}
-
-export async function updateCostoEnvioPedidoWeb(db, pedidoId, costoEnvio) {
-  return withTransaction(db, async (client) => {
-    const cost = Number(costoEnvio);
-    if (!Number.isFinite(cost) || cost < 0) throw validationError("El costo de envío no es válido.");
-    const { rows } = await client.query(
-      `
-        UPDATE ventas.pedidos
-        SET costo_envio = $2, total = subtotal - descuento + $2, costo_envio_confirmado = true
-        WHERE id = $1::uuid AND tipo = 'WEB' AND estado = 'PENDIENTE' AND tipo_entrega = 'DOMICILIO'
-        RETURNING id, total
-      `,
-      [pedidoId, cost],
-    );
-    if (!rows[0]) throw validationError("Pedido web pendiente no encontrado.", "NOT_FOUND");
-    await client.query(
-      `UPDATE ventas.pagos SET monto = $2 WHERE pedido_id = $1::uuid AND estado = 'PENDIENTE'`,
-      [pedidoId, rows[0].total],
-    );
-    return rows[0];
-  });
-}
-
-export async function confirmPagoPedidoWeb(db, pedidoId, { usuarioId, referenciaExterna = null } = {}) {
-  return withTransaction(db, async (client) => {
-    const { rows: orderRows } = await client.query(
-      `SELECT * FROM ventas.pedidos WHERE id = $1::uuid AND tipo = 'WEB' FOR UPDATE`,
-      [pedidoId],
-    );
-    const order = orderRows[0];
-    if (!order) throw validationError("Pedido web no encontrado.", "NOT_FOUND");
-    if (order.estado !== "PENDIENTE") throw validationError("El pedido ya no está pendiente.", "CONFLICT");
-    if (!order.costo_envio_confirmado) throw validationError("Confirma primero el costo de envío.", "CONFLICT");
-
-    const { rows: details } = await client.query(
-      `
-        SELECT d.variante_id, d.cantidad, v.stock_fisico, v.stock_apartado
-        FROM ventas.detalles_pedido d
-        JOIN inventario.variantes_producto v ON v.id = d.variante_id
-        WHERE d.pedido_id = $1::uuid
-        FOR UPDATE OF v
-      `,
-      [pedidoId],
-    );
-    for (const detail of details) {
-      if (Number(detail.stock_fisico) < Number(detail.cantidad) || Number(detail.stock_apartado) < Number(detail.cantidad)) {
-        throw validationError("El inventario reservado del pedido es inconsistente.", "CONFLICT");
-      }
-      await client.query(
-        `
-          UPDATE inventario.variantes_producto
-          SET stock_fisico = stock_fisico - $2,
-              stock_apartado = stock_apartado - $2
-          WHERE id = $1::uuid
-        `,
-        [detail.variante_id, detail.cantidad],
-      );
-      await client.query(
-        `
-          INSERT INTO inventario.movimientos (usuario_id, cantidad, motivo, variante_id, tipo)
-          VALUES ($1::uuid, $2, $3, $4::uuid, 'SALIDA')
-        `,
-        [usuarioId, -Number(detail.cantidad), `Venta web pedido #${order.folio}`, detail.variante_id],
-      );
-    }
-
-    const { rows: pendingPayments } = await client.query(
-      `SELECT id FROM ventas.pagos WHERE pedido_id = $1::uuid AND estado = 'PENDIENTE' ORDER BY fecha_pago DESC LIMIT 1 FOR UPDATE`,
-      [pedidoId],
-    );
-    if (pendingPayments[0]) {
-      await client.query(
-        `
-          UPDATE ventas.pagos
-          SET estado = 'CONFIRMADO', monto = $2,
-              referencia_externa = COALESCE($3, referencia_externa), usuario_id = $4::uuid,
-              fecha_pago = now()
-          WHERE id = $1::uuid
-        `,
-        [pendingPayments[0].id, order.total, normalizeText(referenciaExterna), usuarioId],
-      );
-    } else {
-      await client.query(
-        `
-          INSERT INTO ventas.pagos (pedido_id, monto, metodo, referencia_externa, concepto, estado, usuario_id)
-          VALUES ($1::uuid, $2, $3::metodo_pago_enum, $4, 'PAGO_TOTAL', 'CONFIRMADO', $5::uuid)
-        `,
-        [pedidoId, order.total, order.metodo_pago_solicitado, normalizeText(referenciaExterna), usuarioId],
-      );
-    }
-
-    const { rows } = await client.query(
-      `UPDATE ventas.pedidos SET estado = 'PAGADO', liquidado_at = now() WHERE id = $1::uuid RETURNING *`,
-      [pedidoId],
-    );
-    return rows[0];
   });
 }

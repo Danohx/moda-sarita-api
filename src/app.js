@@ -37,6 +37,9 @@ import alexaOAuthRoutes from "./routes/alexaOAuth.routes.js";
 import tiendaRoutes from "./routes/tienda.routes.js";
 import creditoRoutes from "./routes/credito.routes.js";
 import creditoCronRoutes from "./routes/creditoCron.routes.js";
+import pedidosCronRoutes from "./routes/pedidosCron.routes.js";
+import mercadoPagoRoutes from "./routes/mercadoPago.routes.js";
+import avisosCronRoutes from "./routes/avisosCron.routes.js";
 import analiticaRoutes from "./routes/analitica.routes.js";
 
 const app = express();
@@ -101,6 +104,9 @@ app.use("/api/alexa/oauth", alexaOAuthRoutes);
 app.use("/api/tienda", tiendaRoutes);
 app.use("/api/creditos", creditoRoutes);
 app.use("/api/cron/creditos", creditoCronRoutes);
+app.use("/api/cron/pedidos", pedidosCronRoutes);
+app.use("/api/cron/avisos", avisosCronRoutes);
+app.use("/api/mercado-pago", mercadoPagoRoutes);
 app.use("/api/analitica", analiticaRoutes);
 
 export default app;

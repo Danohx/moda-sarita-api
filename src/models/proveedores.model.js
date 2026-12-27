@@ -11,6 +11,7 @@ export async function listProveedores(
         OR empresa ILIKE '%'||$1||'%'
         OR telefono ILIKE '%'||$1||'%'
         OR COALESCE(email,'') ILIKE '%'||$1||'%'
+        OR COALESCE(nombre_contacto,'') ILIKE '%'||$1||'%'
       )
     ORDER BY empresa ASC;
   `;
@@ -42,33 +43,36 @@ export async function createProveedor(db, payload) {
   return rows[0];
 }
 
+async function getProveedorById(db, id) {
+  const { rows } = await db.query(
+    `SELECT id, empresa, nombre_contacto, telefono, email, direccion, activo
+     FROM inventario.proveedores WHERE id = $1`,
+    [id],
+  );
+  return rows[0] || null;
+}
+
 export async function updateProveedor(db, id, payload) {
-  const {
-    empresa = null,
-    nombre_contacto = null,
-    telefono = null,
-    email = null,
-    direccion = null,
-  } = payload;
+  // Solo cambia lo que viene en el payload; null borra un dato opcional.
+  const campos = [
+    "empresa",
+    "nombre_contacto",
+    "telefono",
+    "email",
+    "direccion",
+  ].filter((campo) => payload[campo] !== undefined);
+
+  if (campos.length === 0) return getProveedorById(db, id);
 
   const sql = `
     UPDATE inventario.proveedores
-    SET
-      empresa = COALESCE($2, empresa),
-      nombre_contacto = COALESCE($3, nombre_contacto),
-      telefono = COALESCE($4, telefono),
-      email = COALESCE($5, email),
-      direccion = COALESCE($6, direccion)
+    SET ${campos.map((campo, i) => `${campo} = $${i + 2}`).join(", ")}
     WHERE id = $1
     RETURNING id, empresa, nombre_contacto, telefono, email, direccion, activo;
   `;
   const { rows } = await db.query(sql, [
     id,
-    empresa,
-    nombre_contacto,
-    telefono,
-    email,
-    direccion,
+    ...campos.map((campo) => payload[campo]),
   ]);
   return rows[0] || null;
 }

@@ -4,6 +4,7 @@ import rateLimit from "express-rate-limit";
 import { useInternalDb } from "../middleware/dbContext.js";
 import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 import { postPedidoWeb, postConfirmarPedidoWeb, postCancelarPedidoWeb, postValidarCuponCheckout, getOpcionesCreditoWeb } from "../controllers/checkout.controller.js";
+import { postIniciarCobro, postVerificarCobro } from "../controllers/mercadoPago.controller.js";
 
 const router = Router();
 
@@ -13,6 +14,14 @@ const checkoutLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { ok: false, msg: "Demasiados intentos de checkout." },
+});
+
+const cobroLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, msg: "Demasiados intentos de pago. Espera un minuto." },
 });
 
 function validar(req, res, next) {
@@ -63,6 +72,22 @@ router.post(
   body("observaciones").optional({ nullable: true }).isLength({ max: 500 }),
   validar,
   postPedidoWeb,
+);
+
+router.post(
+  "/pedidos/:id/mercado-pago",
+  cobroLimiter,
+  param("id").isUUID(),
+  validar,
+  postIniciarCobro,
+);
+
+router.post(
+  "/pedidos/:id/mercado-pago/verificar",
+  cobroLimiter,
+  param("id").isUUID(),
+  validar,
+  postVerificarCobro,
 );
 
 router.post(

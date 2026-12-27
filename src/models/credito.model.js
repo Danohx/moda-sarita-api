@@ -2,6 +2,8 @@
 // SQL y transacciones del módulo de crédito.
 
 import { randomUUID } from "node:crypto";
+import { exigirCorteAbierto } from "./corteCaja.model.js";
+import { getConfigPOS } from "../services/configuracion.service.js";
 import {
   calcularPlanCredito,
   centavosADinero,
@@ -371,7 +373,7 @@ export async function obtenerProximaCuota(db, creditoId) {
   return rows[0] || null;
 }
 
-async function validarMetodoPagoReal(
+export async function validarMetodoPagoReal(
   client,
   metodo,
   { canal = "ADMIN", referenciaExterna = null } = {},
@@ -1533,7 +1535,7 @@ export async function rechazarTransferenciaCreditoPendiente(
 export async function cancelarCredito(
   db,
   creditoId,
-  { motivo, usuarioId = null } = {},
+  { motivo, usuarioId = null, reembolsar = false, reembolso = {} } = {},
 ) {
   if (!String(motivo || "").trim()) {
     throw modelError("El motivo de cancelación es requerido.");
@@ -1580,18 +1582,13 @@ export async function cancelarCredito(
       if (!pedido) {
         throw modelError("Pedido relacionado no encontrado.", "NOT_FOUND");
       }
-      if (
-        dineroACentavos(credito.saldo_pendiente) !==
-        dineroACentavos(credito.monto_financiado)
-      ) {
-        throw modelError(
-          "No se puede cancelar un crédito que ya recibió abonos sin un proceso de reversión.",
-        );
+      if (["CANCELADO", "DEVUELTO"].includes(String(pedido.estado))) {
+        throw modelError("El pedido relacionado ya está cancelado o devuelto.");
       }
 
       const { rows: paymentRows } = await client.query(
         `
-          SELECT id, concepto, monto
+          SELECT id, concepto, monto, metodo
           FROM ventas.pagos
           WHERE credito_id = $1::uuid
             AND estado = 'CONFIRMADO'
@@ -1600,27 +1597,77 @@ export async function cancelarCredito(
               'ABONO_CREDITO',
               'LIQUIDACION_CREDITO'
             )
-          LIMIT 1
+          ORDER BY fecha_pago, id
         `,
         [credito.id],
       );
 
-      if (paymentRows.length) {
-        throw modelError(
-          "No se puede cancelar el crédito porque existe dinero confirmado. Primero debe implementarse y autorizarse el reembolso.",
+      const pagadoCentavos = paymentRows.reduce(
+        (suma, pago) => suma + dineroACentavos(pago.monto),
+        0,
+      );
+
+      // Lo pagado (enganche y abonos) solo se devuelve si se pide.
+      const reembolsoCentavos = reembolsar ? pagadoCentavos : 0;
+
+      if (reembolsoCentavos > 0) {
+        const metodo = reembolso.metodo || paymentRows[0].metodo;
+        const referencia = reembolso.referencia_externa || null;
+
+        await validarMetodoPagoReal(client, metodo, {
+          canal: "ADMIN",
+          referenciaExterna: referencia,
+        });
+
+        const { requerirCorteAbierto } = await getConfigPOS(client);
+        if (requerirCorteAbierto) {
+          await exigirCorteAbierto(
+            client,
+            usuarioId,
+            "Debes abrir turno/corte antes de devolver dinero.",
+          );
+        }
+
+        await client.query(
+          `
+            INSERT INTO ventas.pagos (
+              pedido_id, credito_id, monto, metodo, referencia_externa,
+              concepto, estado, usuario_id
+            )
+            VALUES (
+              $1::uuid, $2::uuid, $3, $4::public.metodo_pago_enum, $5,
+              'REEMBOLSO', 'CONFIRMADO', $6::uuid
+            )
+          `,
+          [
+            credito.pedido_id,
+            credito.id,
+            centavosADinero(reembolsoCentavos),
+            metodo,
+            referencia,
+            usuarioId,
+          ],
         );
       }
 
-      if (["CANCELADO", "DEVUELTO"].includes(String(pedido.estado))) {
-        throw modelError("El pedido relacionado ya está cancelado o devuelto.");
-      }
+      // Una transferencia por revisar ya no tiene crédito al cual aplicarse.
+      await client.query(
+        `
+          UPDATE ventas.pagos
+          SET estado = 'CANCELADO',
+              usuario_id = COALESCE(usuario_id, $2::uuid)
+          WHERE credito_id = $1::uuid
+            AND estado = 'PENDIENTE'
+        `,
+        [credito.id, usuarioId],
+      );
 
       const { rows: details } = await client.query(
         `
           SELECT variante_id, cantidad
           FROM ventas.detalles_pedido
           WHERE pedido_id = $1::uuid
-          ORDER BY id
+          ORDER BY variante_id, id
         `,
         [credito.pedido_id],
       );
@@ -1757,7 +1804,11 @@ export async function cancelarCredito(
         ],
       );
 
-      return updatedRows[0];
+      return {
+        ...updatedRows[0],
+        monto_pagado: centavosADinero(pagadoCentavos),
+        monto_reembolsado: centavosADinero(reembolsoCentavos),
+      };
     },
     { usuarioId },
   );

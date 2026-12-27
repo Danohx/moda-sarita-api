@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { body, param, validationResult } from "express-validator";
 import { useInternalDb } from "../middleware/dbContext.js";
 import {
   requireAuth,
@@ -17,24 +16,7 @@ import {
   getPagoTicketPdf,
   patchEstadoPedidoWeb,
 } from "../controllers/pedidos.controller.js";
-import {
-  postCancelarPedidoWeb,
-  postConfirmarPagoWeb,
-} from "../controllers/pedidos-web.controller.js";
-
 const router = Router();
-
-function validar(req, res, next) {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({
-      ok: false,
-      msg: "Datos inválidos",
-      errores: errors.array(),
-    });
-  }
-  next();
-}
 
 router.use(useInternalDb, requireAuth);
 
@@ -48,31 +30,6 @@ router.post(
   requireAnyPermission("ventas.apartados.cancel", "ventas.pedidos.update"),
   postVencerApartadosExpirados,
 );
-router.get(
-  "/vencer-expirados",
-  requireAnyPermission("ventas.apartados.cancel", "ventas.pedidos.update"),
-  postVencerApartadosExpirados,
-);
-
-router.post(
-  "/:id/confirmar-pago-web",
-  requirePermission("ventas.pedidos.update"),
-  param("id").isUUID(),
-  body("referencia_externa")
-    .optional({ nullable: true })
-    .isLength({ max: 150 }),
-  validar,
-  postConfirmarPagoWeb,
-);
-router.post(
-  "/:id/cancelar-web",
-  requirePermission("ventas.pedidos.cancel"),
-  param("id").isUUID(),
-  body("motivo_cancelacion").trim().isLength({ min: 3, max: 500 }),
-  validar,
-  postCancelarPedidoWeb,
-);
-
 router.get(
   "/:id",
   requireAnyPermission("ventas.pedidos.read", "ventas.apartados.read"),

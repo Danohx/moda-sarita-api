@@ -5,6 +5,7 @@ import {
   validarCuponCheckout,
   obtenerOpcionesCreditoWeb,
 } from "../models/checkout.model.js";
+import { cerrarCobro, exigirCobro } from "../services/cobroPedidos.service.js";
 
 function handleCheckoutError(res, error, fallbackMessage) {
   console.error(fallbackMessage, error);
@@ -65,6 +66,7 @@ export async function postPedidoWeb(req, res) {
 
 export async function postConfirmarPedidoWeb(req, res) {
   try {
+    await exigirCobro(req.db, req.params.id);
     const data = await confirmarPedidoWeb(
       req.db,
       req.params.id,
@@ -90,6 +92,7 @@ export async function postConfirmarPedidoWeb(req, res) {
 
 export async function postCancelarPedidoWeb(req, res) {
   try {
+    await cerrarCobro(req.db, req.params.id);
     const data = await cancelarPedidoWeb(
       req.db,
       req.params.id,

@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import { getConfigCheckout } from "../services/configuracion.service.js";
+import { mercadoPagoDisponible } from "../services/mercadoPago.service.js";
+import { buscarZona } from "../services/zonasEntrega.service.js";
+import { listarZonas } from "./zonasEntrega.model.js";
 import {
   crearCreditoEnTransaccion,
   obtenerParametrosCredito,
@@ -353,12 +356,12 @@ async function getMetodoPagoWeb(client, metodo) {
   return rows[0] || null;
 }
 
-async function calcularCupon(
+export async function calcularCupon(
   client,
   codigo,
   subtotal,
   clienteId,
-  { bloquear = true } = {},
+  { canal: canalVenta = "WEB" } = {},
 ) {
   if (!codigo) {
     return {
@@ -378,15 +381,14 @@ async function calcularCupon(
     };
   }
 
-  if (!clienteId) {
+  // En mostrador se puede vender sin cliente; en la web siempre hay uno.
+  if (!clienteId && canalVenta === "WEB") {
     throw checkoutError(
       "Se requiere un cliente para aplicar el cupón.",
       400,
       "COUPON_CUSTOMER_REQUIRED",
     );
   }
-
-  const lockClause = bloquear ? "FOR UPDATE" : "";
 
   const { rows } = await client.query(
     `
@@ -436,11 +438,13 @@ async function calcularCupon(
     .trim()
     .toUpperCase();
 
-  if (!["WEB", "AMBOS"].includes(canal)) {
+  if (![canalVenta, "AMBOS"].includes(canal)) {
     throw checkoutError(
-      "Este cupón no está disponible para compras en línea.",
+      canalVenta === "WEB"
+        ? "Este cupón no está disponible para compras en línea."
+        : "Este cupón solo es válido para compras en línea.",
       400,
-      "COUPON_NOT_AVAILABLE_WEB",
+      `COUPON_NOT_AVAILABLE_${canalVenta}`,
     );
   }
 
@@ -458,7 +462,9 @@ async function calcularCupon(
 
   if (cupon.solo_clientes_registrados === true && !clienteId) {
     throw checkoutError(
-      "Este cupón requiere una cuenta registrada.",
+      canalVenta === "WEB"
+        ? "Este cupón requiere una cuenta registrada."
+        : "Selecciona al cliente: este cupón es solo para clientes registrados.",
       400,
       "REGISTERED_CUSTOMER_REQUIRED",
     );
@@ -511,6 +517,14 @@ async function calcularCupon(
       ? null
       : Number(cupon.uso_maximo_por_cliente);
 
+  if (usoMaximoPorCliente !== null && !clienteId) {
+    throw checkoutError(
+      "Selecciona al cliente: este cupón tiene un límite de usos por cliente.",
+      400,
+      "COUPON_CUSTOMER_REQUIRED",
+    );
+  }
+
   if (usoMaximoPorCliente !== null && usosCliente >= usoMaximoPorCliente) {
     throw checkoutError(
       usoMaximoPorCliente === 1
@@ -562,6 +576,7 @@ async function calcularCupon(
   return {
     cupon_id: cupon.id,
     codigo: cupon.codigo,
+    acumulable: cupon.acumulable === true,
     descuento,
 
     uso_maximo: usoMaximo,
@@ -580,7 +595,30 @@ async function calcularCupon(
   };
 }
 
-function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config }) {
+/** Sin zonas activas se entrega en cualquier lugar con el costo general. */
+function resolverZona(zonas, direccion) {
+  if (zonas.length === 0) return null;
+
+  if (direccion.latitud === null || direccion.longitud === null) {
+    throw checkoutError(
+      "Marca tu domicilio en el mapa para calcular el envío.",
+      409,
+      "LOCATION_REQUIRED",
+    );
+  }
+
+  const zona = buscarZona(zonas, direccion.latitud, direccion.longitud);
+  if (!zona) {
+    throw checkoutError(
+      "Aún no entregamos en ese domicilio. Puedes recoger tu pedido en la tienda.",
+      409,
+      "OUT_OF_DELIVERY_ZONE",
+    );
+  }
+  return zona;
+}
+
+function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config, zona }) {
   if (!config.habilitado) {
     throw checkoutError(
       "El checkout se encuentra temporalmente deshabilitado.",
@@ -621,7 +659,9 @@ function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config }) {
       subtotalNeto >= config.envioGratisDesde;
 
     return {
-      costoEnvio: envioGratis ? 0 : money(config.costoEnvioDomicilio),
+      costoEnvio: envioGratis
+        ? 0
+        : money(zona ? zona.costo_envio : config.costoEnvioDomicilio),
 
       envioGratis,
       subtotalNeto,
@@ -781,13 +821,19 @@ export async function crearPedidoWeb(
     }
 
     const paymentConfig = await getMetodoPagoWeb(client, metodo);
-    if (!paymentConfig || paymentConfig.activo_web !== true) {
+    const conMercadoPago = metodo === "MERCADO_PAGO";
+    if (
+      !paymentConfig ||
+      paymentConfig.activo_web !== true ||
+      (conMercadoPago && !mercadoPagoDisponible())
+    ) {
       throw checkoutError(
         "El método de pago no está disponible en la tienda web.",
       );
     }
 
     if (
+      !conMercadoPago &&
       paymentConfig.requiere_referencia === true &&
       !String(referencia_externa || "").trim()
     ) {
@@ -875,11 +921,16 @@ export async function crearPedidoWeb(
     );
     const checkoutConfig = await getConfigCheckout(client);
 
+    const zona = direccion
+      ? resolverZona(await listarZonas(client, { soloActivas: true }), direccion)
+      : null;
+
     const envio = calcularCostoEnvio({
       tipoEntrega,
       subtotal,
       descuento: coupon.descuento,
       config: checkoutConfig,
+      zona,
     });
 
     const costoEnvio = envio.costoEnvio;
@@ -1015,9 +1066,12 @@ export async function crearPedidoWeb(
           ciudad,
           estado,
           codigo_postal,
-          referencias
+          referencias,
+          latitud,
+          longitud,
+          zona_entrega
         )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
       `,
         [
           pedido.id,
@@ -1031,6 +1085,9 @@ export async function crearPedidoWeb(
           direccion.estado,
           direccion.codigo_postal,
           direccion.referencias,
+          direccion.latitud,
+          direccion.longitud,
+          zona?.nombre ?? null,
         ],
       );
     }
@@ -1184,7 +1241,9 @@ export async function crearPedidoWeb(
           pedido.id,
           total,
           metodo,
-          referencia_externa ? String(referencia_externa).trim() : null,
+          referencia_externa && !conMercadoPago
+            ? String(referencia_externa).trim()
+            : null,
         ],
       );
     }
@@ -1231,7 +1290,7 @@ export async function confirmarPedidoWeb(
     await client.query("BEGIN");
 
     await client.query("SELECT set_config('app.user_id', $1, true)", [
-      usuarioId,
+      usuarioId ? String(usuarioId) : "",
     ]);
 
     const { rows: pedidoRows } = await client.query(
@@ -1564,7 +1623,7 @@ export async function cancelarPedidoWeb(
     await client.query("BEGIN");
 
     await client.query("SELECT set_config('app.user_id', $1, true)", [
-      usuarioId,
+      usuarioId ? String(usuarioId) : "",
     ]);
 
     const { rows: pedidoRows } = await client.query(
@@ -1614,9 +1673,10 @@ export async function cancelarPedidoWeb(
       `
         SELECT
           variante_id,
-          cantidad
+          SUM(cantidad) AS cantidad
         FROM ventas.detalles_pedido
         WHERE pedido_id = $1::uuid
+        GROUP BY variante_id
         ORDER BY variante_id
       `,
       [pedido.id],
@@ -1650,7 +1710,13 @@ export async function cancelarPedidoWeb(
         );
       }
 
-      for (const detalle of detalles) {
+      // Hay pedidos históricos que nunca apartaron mercancía: se cancelan sin
+      // mover inventario.
+      const reservados = variantes.every((v) => Number(v.stock_apartado) === 0)
+        ? []
+        : detalles;
+
+      for (const detalle of reservados) {
         const variante = variantesMap.get(detalle.variante_id);
 
         if (Number(variante.stock_apartado) < Number(detalle.cantidad)) {
@@ -1662,7 +1728,7 @@ export async function cancelarPedidoWeb(
         }
       }
 
-      for (const detalle of detalles) {
+      for (const detalle of reservados) {
         const stockResult = await client.query(
           `
             UPDATE inventario.variantes_producto
@@ -1800,9 +1866,7 @@ export async function validarCuponCheckout(db, usuarioId, { codigo, items }) {
 
   subtotal = money(subtotal);
 
-  const cupon = await calcularCupon(db, codigo, subtotal, cliente.id, {
-    bloquear: false,
-  });
+  const cupon = await calcularCupon(db, codigo, subtotal, cliente.id);
 
   const total = money(subtotal - cupon.descuento);
 

@@ -13,6 +13,8 @@ import {
   generarTicketPagoPdfStream,
 } from "../utils/pdf/ticketPedido.pdf.js";
 import { getConfigTicket } from "../services/configuracion.service.js";
+import { procesarVencimientosPedidos } from "../services/vencimientosPedidos.service.js";
+import { responderErrorPedido } from "../utils/errorPedido.util.js";
 
 const METODOS_PAGO_VALIDOS = new Set([
   "EFECTIVO",
@@ -31,13 +33,6 @@ function toInt(value, fallback) {
 
 export async function getPedidosAdmin(req, res) {
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
     const tipo = req.query.tipo
       ? String(req.query.tipo).trim().toUpperCase()
       : null;
@@ -68,7 +63,7 @@ export async function getPedidosAdmin(req, res) {
       });
     }
 
-    const data = await listPedidosAdmin(req.db, {
+    const { items, total } = await listPedidosAdmin(req.db, {
       tipo,
       estado,
       cliente_id,
@@ -77,26 +72,14 @@ export async function getPedidosAdmin(req, res) {
       offset,
     });
 
-    return res.json({ ok: true, data });
+    return res.json({ ok: true, data: items, total });
   } catch (err) {
-    console.error("getPedidosAdmin error:", err);
-    return res.status(500).json({
-      ok: false,
-      message: "Error listando pedidos",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error listando pedidos");
   }
 }
 
 export async function getPedidoByIdAdmin(req, res) {
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
     const id = String(req.params.id || "").trim();
 
     if (!id) {
@@ -117,24 +100,12 @@ export async function getPedidoByIdAdmin(req, res) {
 
     return res.json({ ok: true, data });
   } catch (err) {
-    console.error("getPedidoByIdAdmin error:", err);
-    return res.status(500).json({
-      ok: false,
-      message: "Error obteniendo pedido",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error obteniendo pedido");
   }
 }
 
 export async function postAbonoApartado(req, res) {
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
     const pedidoId = String(req.params.id || "").trim();
 
     if (!pedidoId) {
@@ -176,47 +147,12 @@ export async function postAbonoApartado(req, res) {
       pago_generado: data.pago_generado,
     });
   } catch (err) {
-    if (err.code === "22P02") {
-      return res.status(400).json({
-        ok: false,
-        message: "Formato de ID inválido",
-      });
-    }
-
-    if (err.code === "23514") {
-      return res.status(400).json({
-        ok: false,
-        message: "El pago no cumple una restricción de la base de datos",
-        detail: err.detail,
-      });
-    }
-
-    if (err.status) {
-      return res.status(err.status).json({
-        ok: false,
-        message: err.message,
-      });
-    }
-
-    console.error("postAbonoApartado error:", err);
-
-    return res.status(500).json({
-      ok: false,
-      message: "Error registrando abono",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error registrando abono");
   }
 }
 
 export async function postCancelarApartado(req, res) {
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
     const pedidoId = String(req.params.id || "").trim();
 
     if (!pedidoId) {
@@ -281,47 +217,12 @@ export async function postCancelarApartado(req, res) {
       politica_reembolso: result.politica_reembolso,
     });
   } catch (err) {
-    if (err.code === "22P02") {
-      return res.status(400).json({
-        ok: false,
-        message: "Formato de ID inválido",
-      });
-    }
-
-    if (err.code === "23514") {
-      return res.status(400).json({
-        ok: false,
-        message: "La operación no cumple una restricción de la base de datos",
-        detail: err.detail,
-      });
-    }
-
-    if (err.status) {
-      return res.status(err.status).json({
-        ok: false,
-        message: err.message,
-      });
-    }
-
-    console.error("postCancelarApartado error:", err);
-
-    return res.status(500).json({
-      ok: false,
-      message: "Error cancelando apartado",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error cancelando apartado");
   }
 }
 
 export async function postLiquidarApartado(req, res) {
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
     const pedidoId = String(req.params.id || "").trim();
 
     if (!pedidoId) {
@@ -333,7 +234,8 @@ export async function postLiquidarApartado(req, res) {
 
     const { metodo, referencia_externa = null } = req.body || {};
 
-    if (!metodo || !METODOS_PAGO_VALIDOS.has(String(metodo).toUpperCase())) {
+    // Sin método solo se acepta cuando el anticipo ya cubrió el total.
+    if (metodo && !METODOS_PAGO_VALIDOS.has(String(metodo).toUpperCase())) {
       return res.status(400).json({
         ok: false,
         message: "Método de pago inválido",
@@ -341,7 +243,7 @@ export async function postLiquidarApartado(req, res) {
     }
 
     const data = await liquidarApartado(req.db, pedidoId, {
-      metodo: String(metodo).toUpperCase(),
+      metodo: metodo ? String(metodo).toUpperCase() : null,
       referencia_externa,
       usuario_id: req.user?.id ?? null,
     });
@@ -353,82 +255,33 @@ export async function postLiquidarApartado(req, res) {
       pago_generado: data.pago_generado,
     });
   } catch (err) {
-    if (err.code === "22P02") {
-      return res.status(400).json({
-        ok: false,
-        message: "Formato de ID inválido",
-      });
-    }
-
-    if (err.code === "23514") {
-      return res.status(400).json({
-        ok: false,
-        message: "La operación no cumple una restricción de la base de datos",
-        detail: err.detail,
-      });
-    }
-
-    if (err.status) {
-      return res.status(err.status).json({
-        ok: false,
-        message: err.message,
-      });
-    }
-
-    console.error("postLiquidarApartado error:", err);
-
-    return res.status(500).json({
-      ok: false,
-      message: "Error liquidando apartado",
-      detail: err.message,
-    });
+    return responderErrorPedido(res, err, "Error liquidando apartado");
   }
 }
 
 export async function postVencerApartadosExpirados(req, res) {
-  const authHeader = req.headers.authorization;
-
-  if (
-    process.env.NODE_ENV === "production" &&
-    process.env.CRON_SECRET &&
-    authHeader !== `Bearer ${process.env.CRON_SECRET}`
-  ) {
-    return res.status(401).json({
-      ok: false,
-      message: "No autorizado",
-    });
-  }
-
   try {
-    if (!req.db) {
-      return res.status(500).json({
-        ok: false,
-        message: "DB context no configurado (req.db)",
-      });
-    }
-
-    const data = await vencerApartadosExpirados(req.db);
-
-    return res.json({
-      ok: true,
-      message: data.message,
-      data,
+    const data = await vencerApartadosExpirados(req.db, {
+      usuarioId: req.user.id,
     });
+
+    return res.json({ ok: true, message: data.message, data });
   } catch (err) {
-    if (err.status) {
-      return res.status(err.status).json({
-        ok: false,
-        message: err.message,
-      });
-    }
+    return responderErrorPedido(
+      res,
+      err,
+      "Error venciendo apartados expirados",
+    );
+  }
+}
 
-    console.error("postVencerApartadosExpirados error:", err);
-
-    return res.status(500).json({
-      ok: false,
-      message: "Error venciendo apartados expirados",
-      detail: err.message,
-    });
+/** Tarea diaria: apartados vencidos y pedidos web que nadie pagó. */
+export async function procesarVencimientosPedidosCron(req, res) {
+  try {
+    const data = await procesarVencimientosPedidos(req.db);
+    return res.json({ ok: true, data });
+  } catch (err) {
+    return responderErrorPedido(res, err, "Error procesando vencimientos");
   }
 }
 
@@ -581,34 +434,16 @@ export async function patchEstadoPedidoWeb(req, res) {
       });
     }
 
-    const data = await cambiarEstadoPedidoWeb(req.db, pedidoId, estado);
+    const data = await cambiarEstadoPedidoWeb(req.db, pedidoId, estado, {
+      usuarioId: req.user.id,
+    });
 
     return res.json({
       ok: true,
       message: `Pedido actualizado a ${estado}.`,
       data,
     });
-  } catch (error) {
-    console.error("patchEstadoPedidoWeb error:", error);
-
-    if (error.code === "NOT_FOUND") {
-      return res.status(404).json({
-        ok: false,
-        message: error.message,
-      });
-    }
-
-    if (error.code === "VALIDATION" || error.code === "INVALID_STATE") {
-      return res.status(409).json({
-        ok: false,
-        message: error.message,
-      });
-    }
-
-    return res.status(500).json({
-      ok: false,
-      message: "No se pudo actualizar el pedido.",
-      detail: error.message,
-    });
+  } catch (err) {
+    return responderErrorPedido(res, err, "No se pudo actualizar el pedido");
   }
 }

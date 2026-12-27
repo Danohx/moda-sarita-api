@@ -10,6 +10,160 @@ function corteError(message, code = "NOT_FOUND") {
   return error;
 }
 
+/**
+ * Exige un turno abierto para mover dinero. Bloquea el corte para que no se
+ * cierre a mitad de la operación.
+ */
+export async function exigirCorteAbierto(
+  client,
+  usuarioId,
+  mensaje = "Debes abrir turno/corte antes de registrar movimientos de dinero.",
+) {
+  const { rows } = await client.query(
+    `
+      SELECT id
+      FROM ventas.corte_caja
+      WHERE usuario_id = $1::uuid
+        AND fin_turno IS NULL
+      LIMIT 1
+      FOR SHARE
+    `,
+    [usuarioId],
+  );
+
+  if (!rows[0]) throw corteError(mensaje, "CASH_CUT_REQUIRED");
+  return rows[0];
+}
+
+let tablaMovimientosLista = false;
+
+// La tabla se crea con docs/sql/2026-12-27-operacion.sql. Mientras no exista,
+// los cortes deben seguir funcionando.
+async function existeTablaMovimientos(client) {
+  if (tablaMovimientosLista) return true;
+  const { rows } = await client.query(
+    "SELECT to_regclass('ventas.movimientos_caja') IS NOT NULL AS existe",
+  );
+  tablaMovimientosLista = rows[0].existe;
+  return tablaMovimientosLista;
+}
+
+async function obtenerMovimientosCaja(client, corteId) {
+  if (!(await existeTablaMovimientos(client))) {
+    return { items: [], entradas: 0, retiros: 0, neto: 0 };
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT id, tipo, monto, motivo, created_at
+      FROM ventas.movimientos_caja
+      WHERE corte_id = $1
+      ORDER BY created_at, id
+    `,
+    [corteId],
+  );
+
+  const items = rows.map((row) => ({ ...row, monto: toMoney(row.monto) }));
+  const sumar = (tipo) =>
+    toMoney(
+      items
+        .filter((item) => item.tipo === tipo)
+        .reduce((sum, item) => sum + item.monto, 0),
+    );
+  const entradas = sumar("ENTRADA");
+  const retiros = sumar("RETIRO");
+
+  return { items, entradas, retiros, neto: toMoney(entradas - retiros) };
+}
+
+export async function registrarMovimientoCaja(
+  db,
+  { usuarioId, tipo, monto, motivo },
+) {
+  const tipoFinal = String(tipo || "").trim().toUpperCase();
+  const montoFinal = toMoney(monto);
+  const motivoFinal = String(motivo || "").trim();
+
+  if (!["ENTRADA", "RETIRO"].includes(tipoFinal)) {
+    throw corteError("El tipo debe ser ENTRADA o RETIRO.", "VALIDATION");
+  }
+  if (montoFinal <= 0) {
+    throw corteError("El monto debe ser mayor a 0.", "VALIDATION");
+  }
+  if (motivoFinal.length < 3 || motivoFinal.length > 300) {
+    throw corteError(
+      "El motivo es requerido (entre 3 y 300 caracteres).",
+      "VALIDATION",
+    );
+  }
+
+  const client = await db.connect();
+
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.user_id', $1, true)", [
+      String(usuarioId),
+    ]);
+
+    if (!(await existeTablaMovimientos(client))) {
+      throw corteError(
+        "Los movimientos de caja aún no están habilitados en esta base de datos.",
+        "CONFIGURATION",
+      );
+    }
+
+    // Se bloquea el corte: dos retiros simultáneos no pueden dejar la caja en
+    // negativo.
+    const { rows: corteRows } = await client.query(
+      `
+        SELECT *
+        FROM ventas.corte_caja
+        WHERE usuario_id = $1::uuid
+          AND fin_turno IS NULL
+        LIMIT 1
+        FOR UPDATE
+      `,
+      [usuarioId],
+    );
+    const corte = corteRows[0];
+
+    if (!corte) {
+      throw corteError(
+        "Debes abrir turno/corte antes de registrar movimientos de caja.",
+        "CASH_CUT_REQUIRED",
+      );
+    }
+
+    if (tipoFinal === "RETIRO") {
+      const { resumen } = await enriquecerCorte(client, corte);
+      if (montoFinal > resumen.efectivo_esperado) {
+        throw corteError(
+          `No puedes retirar más del efectivo esperado en caja ($${resumen.efectivo_esperado.toFixed(2)}).`,
+          "CONFLICT",
+        );
+      }
+    }
+
+    const { rows } = await client.query(
+      `
+        INSERT INTO ventas.movimientos_caja
+          (corte_id, usuario_id, tipo, monto, motivo)
+        VALUES ($1, $2::uuid, $3, $4, $5)
+        RETURNING id, corte_id, tipo, monto, motivo, created_at
+      `,
+      [corte.id, usuarioId, tipoFinal, montoFinal, motivoFinal],
+    );
+
+    await client.query("COMMIT");
+    return { ...rows[0], monto: toMoney(rows[0].monto) };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function obtenerCorteBaseActual(client, usuarioId) {
   const { rows } = await client.query(
     `
@@ -149,9 +303,9 @@ async function obtenerConceptosCobrados(
         pg.concepto::text AS codigo,
         CASE pg.concepto::text
           WHEN 'PAGO_TOTAL' THEN 'Ventas cobradas'
-          WHEN 'ANTICIPO' THEN 'Anticipos de apartados'
-          WHEN 'ABONO' THEN 'Abonos de apartados'
-          WHEN 'LIQUIDACION' THEN 'Liquidaciones de apartados'
+          WHEN 'ANTICIPO_APARTADO' THEN 'Anticipos de apartados'
+          WHEN 'ABONO_APARTADO' THEN 'Abonos de apartados'
+          WHEN 'LIQUIDACION_APARTADO' THEN 'Liquidaciones de apartados'
           WHEN 'ENGANCHE_CREDITO' THEN 'Enganches de credito'
           WHEN 'ABONO_CREDITO' THEN 'Abonos de credito'
           WHEN 'LIQUIDACION_CREDITO' THEN 'Liquidaciones de credito'
@@ -178,9 +332,9 @@ async function obtenerConceptosCobrados(
       ORDER BY
         CASE pg.concepto::text
           WHEN 'PAGO_TOTAL' THEN 1
-          WHEN 'ANTICIPO' THEN 2
-          WHEN 'ABONO' THEN 3
-          WHEN 'LIQUIDACION' THEN 4
+          WHEN 'ANTICIPO_APARTADO' THEN 2
+          WHEN 'ABONO_APARTADO' THEN 3
+          WHEN 'LIQUIDACION_APARTADO' THEN 4
           WHEN 'ENGANCHE_CREDITO' THEN 5
           WHEN 'ABONO_CREDITO' THEN 6
           WHEN 'LIQUIDACION_CREDITO' THEN 7
@@ -258,22 +412,23 @@ function construirCobranzaCredito(conceptos) {
   };
 }
 
-async function enriquecerCorte(client, corte) {
+export async function enriquecerCorte(client, corte) {
   const args = {
     usuarioId: corte.usuario_id,
     inicioTurno: corte.inicio_turno,
     finTurno: corte.fin_turno || null,
   };
 
-  const [metodos, conceptos, financiamiento] = await Promise.all([
-    obtenerMetodosCobrados(client, args),
-    obtenerConceptosCobrados(client, args),
-    obtenerFinanciamientoTurno(client, args),
-  ]);
+  const metodos = await obtenerMetodosCobrados(client, args);
+  const conceptos = await obtenerConceptosCobrados(client, args);
+  const financiamiento = await obtenerFinanciamientoTurno(client, args);
+  const movimientosCaja = await obtenerMovimientosCaja(client, corte.id);
 
   const cobranzaCreditos = construirCobranzaCredito(conceptos);
   const fondoInicial = toMoney(corte.fondo_inicial);
-  const efectivoEsperado = toMoney(fondoInicial + metodos.totalCaja);
+  const efectivoEsperado = toMoney(
+    fondoInicial + metodos.totalCaja + movimientosCaja.neto,
+  );
 
   const totalTarjeta = toMoney(
     metodos.metodos
@@ -291,6 +446,7 @@ async function enriquecerCorte(client, corte) {
     desglose_conceptos: conceptos,
     cobranza_creditos: cobranzaCreditos,
     financiamiento_creditos: financiamiento,
+    movimientos_caja: movimientosCaja,
     totales_metodos: {
       total_caja: metodos.totalCaja,
       total_pagos: metodos.totalPagos,
@@ -302,6 +458,8 @@ async function enriquecerCorte(client, corte) {
       total_tarjeta: totalTarjeta,
       total_transferencia: totalTransferencia,
       total_pagos: metodos.totalPagos,
+      entradas_caja: movimientosCaja.entradas,
+      retiros_caja: movimientosCaja.retiros,
       efectivo_esperado: efectivoEsperado,
     },
   };
@@ -313,7 +471,7 @@ export async function obtenerCorteActualDetallado(db, usuarioId) {
   try {
     const corte = await obtenerCorteBaseActual(client, usuarioId);
     if (!corte) return null;
-    return enriquecerCorte(client, corte);
+    return await enriquecerCorte(client, corte);
   } finally {
     client.release();
   }
@@ -330,7 +488,7 @@ export async function obtenerCorteDetalladoPorId(db, corteId, usuario) {
       throw corteError('No tienes permiso para consultar este corte', 'FORBIDDEN');
     }
 
-    return enriquecerCorte(client, corte);
+    return await enriquecerCorte(client, corte);
   } finally {
     client.release();
   }

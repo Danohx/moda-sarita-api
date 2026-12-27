@@ -90,7 +90,7 @@ export async function crearEntorno() {
   let ultimaIp = 0;
   const ipNueva = () => `10.9.${Math.floor(++ultimaIp / 250)}.${(ultimaIp % 250) + 1}`;
 
-  async function pedir(metodo, ruta, { body, token, origen, cookies, ip = ipNueva() } = {}) {
+  async function pedir(metodo, ruta, { body, token, origen, cookies, idempotencia, ip = ipNueva() } = {}) {
     const res = await fetch(base + ruta, {
       method: metodo,
       headers: {
@@ -99,6 +99,7 @@ export async function crearEntorno() {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(origen ? { Origin: origen } : {}),
         ...(cookies ? { Cookie: cookies } : {}),
+        ...(idempotencia ? { "Idempotency-Key": idempotencia } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -175,7 +176,7 @@ export async function crearEntorno() {
   }
 
   return {
-    pedir, query, correos, correo, PASSWORD, correoNuevo, ipNueva,
+    base, pedir, query, correos, correo, PASSWORD, correoNuevo, ipNueva,
     crearRol, idRol, crearUsuario, entrar, cerrar,
   };
 }

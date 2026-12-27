@@ -6,6 +6,7 @@ import {
   createMovimientoAndApply,
   getAlertasInventario,
 } from "../models/inventario.model.js";
+import { resolverMotivoAjuste } from "../services/configuracion.service.js";
 
 function toInt(v, def) {
   const n = Number(v);
@@ -177,8 +178,8 @@ export async function postMovimientoInventario(req, res) {
         .json({ ok: false, msg: "variante_id es requerido" });
     }
 
-    const mot = motivo ? String(motivo).trim() : "";
-    if (mot.length < 3) {
+    const mot = await resolverMotivoAjuste(req.db, motivo);
+    if (!mot) {
       return res
         .status(400)
         .json({ ok: false, msg: "motivo requerido (mín 3 caracteres)" });
