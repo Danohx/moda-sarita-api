@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import {
   generateAccessToken,
   generateMagicToken,
@@ -27,6 +28,12 @@ import {
   enviarRecuperacion,
   enviarVerificacionCorreo,
 } from "../services/correoAcceso.service.js";
+import {
+  borrarSesion,
+  guardarSesion,
+  leerTokenRenovacion,
+  usaCookies,
+} from "../services/cookiesSesion.service.js";
 
 const passwordRegex =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.#_-])[A-Za-z\d@$!%*?&.#_-]{8,}$/;
@@ -53,7 +60,15 @@ function demasiadosIntentos(res) {
   });
 }
 
-async function abrirSesion(req, user, { sid = crypto.randomUUID(), tfa }) {
+// En el navegador los tokens viajan solo en cookies HttpOnly, fuera del alcance
+// de JavaScript. Los clientes sin origen conocido los reciben en la respuesta.
+function entregarTokens(req, res, tokens) {
+  if (!usaCookies(req)) return tokens;
+  guardarSesion(req, res, tokens);
+  return {};
+}
+
+async function abrirSesion(req, res, user, { sid = crypto.randomUUID(), tfa }) {
   const refreshToken = generateRefreshToken({ userId: user.id, sid });
 
   await crearSesion(req.db, {
@@ -65,14 +80,15 @@ async function abrirSesion(req, user, { sid = crypto.randomUUID(), tfa }) {
     expiresAt: new Date(Date.now() + DURACION_SESION),
   });
 
+  const accessToken = generateAccessToken({
+    userId: user.id,
+    correo: user.email,
+    sid,
+    tfa,
+  });
+
   return {
-    accessToken: generateAccessToken({
-      userId: user.id,
-      correo: user.email,
-      sid,
-      tfa,
-    }),
-    refreshToken,
+    ...entregarTokens(req, res, { accessToken, refreshToken }),
     user: { correo: user.email, tfaEnabled: tfa },
   };
 }
@@ -202,7 +218,7 @@ export const verifyEmail = async (req, res) => {
 
     return res.json({
       requires2FA: false,
-      ...(await abrirSesion(req, user, { tfa: false })),
+      ...(await abrirSesion(req, res, user, { tfa: false })),
       mensaje: "Correo confirmado. Tu cuenta está activa.",
     });
   } catch (error) {
@@ -268,7 +284,7 @@ export const login = async (req, res) => {
 
     return res.json({
       requires2FA: false,
-      ...(await abrirSesion(req, user, { tfa: false })),
+      ...(await abrirSesion(req, res, user, { tfa: false })),
       mensaje: "Inicio de sesión exitoso.",
     });
   } catch (e) {
@@ -318,7 +334,7 @@ export const verifyLogin2FA = async (req, res) => {
 
     return res.json({
       success: true,
-      ...(await abrirSesion(req, user, { sid: decoded.sid, tfa: true })),
+      ...(await abrirSesion(req, res, user, { sid: decoded.sid, tfa: true })),
       mensaje: "Inicio de sesión 2FA exitoso.",
     });
   } catch (e) {
@@ -409,7 +425,7 @@ export const verifyMagicLink = async (req, res) => {
 
     return res.json({
       requires2FA: false,
-      ...(await abrirSesion(req, user, { sid: decoded.jti, tfa: false })),
+      ...(await abrirSesion(req, res, user, { sid: decoded.jti, tfa: false })),
       mensaje: "Inicio de sesión exitoso.",
     });
   } catch (e) {
@@ -498,9 +514,14 @@ export const resetPassword = async (req, res) => {
 
 // ========================= REFRESH TOKEN =========================
 export const refreshSession = async (req, res) => {
-  const { refreshToken } = req.body;
+  const refreshToken = req.body?.refreshToken || leerTokenRenovacion(req);
   if (!refreshToken)
     return res.status(401).json({ mensaje: "Token requerido" });
+
+  const rechazar = (mensaje) => {
+    borrarSesion(req, res);
+    return res.status(403).json({ mensaje });
+  };
 
   try {
     const decoded = verifyRefreshToken(refreshToken);
@@ -517,20 +538,20 @@ export const refreshSession = async (req, res) => {
     );
 
     if (sessions.length === 0)
-      return res.status(403).json({ mensaje: "Sesión inválida o revocada." });
+      return rechazar("Sesión inválida o revocada.");
 
     const s = sessions[0];
     if (s.revoked_at)
-      return res.status(403).json({ mensaje: "Sesión revocada." });
+      return rechazar("Sesión revocada.");
     if (new Date(s.expires_at) <= new Date())
-      return res.status(403).json({ mensaje: "Sesión expirada." });
+      return rechazar("Sesión expirada.");
 
     const { rows: users } = await req.db.query(
       "SELECT id, email, tfa_enabled FROM seguridad.usuarios WHERE id = $1 AND activo = true",
       [userId],
     );
     if (users.length === 0)
-      return res.status(403).json({ mensaje: "Usuario no existe o inactivo" });
+      return rechazar("Usuario no existe o inactivo");
 
     const u = users[0];
     const accessToken = generateAccessToken({
@@ -540,15 +561,22 @@ export const refreshSession = async (req, res) => {
       tfa: !!u.tfa_enabled,
     });
 
-    return res.json({ accessToken });
+    return res.json({
+      ok: true,
+      ...entregarTokens(req, res, { accessToken }),
+    });
   } catch (e) {
-    return res.status(403).json({ mensaje: "Token inválido o expirado" });
+    if (e instanceof jwt.JsonWebTokenError)
+      return rechazar("Token inválido o expirado");
+    console.error("Error al renovar sesión:", e);
+    return res.status(500).json({ mensaje: "Error interno del servidor." });
   }
 };
 
 // ========================= LOGOUT =========================
 export const logout = async (req, res) => {
-  const { refreshToken } = req.body;
+  const refreshToken = req.body?.refreshToken || leerTokenRenovacion(req);
+  borrarSesion(req, res);
   if (!refreshToken) return res.sendStatus(204);
 
   try {

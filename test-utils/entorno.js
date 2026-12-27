@@ -90,13 +90,15 @@ export async function crearEntorno() {
   let ultimaIp = 0;
   const ipNueva = () => `10.9.${Math.floor(++ultimaIp / 250)}.${(ultimaIp % 250) + 1}`;
 
-  async function pedir(metodo, ruta, { body, token, ip = ipNueva() } = {}) {
+  async function pedir(metodo, ruta, { body, token, origen, cookies, ip = ipNueva() } = {}) {
     const res = await fetch(base + ruta, {
       method: metodo,
       headers: {
         "Content-Type": "application/json",
         "X-Forwarded-For": ip,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(origen ? { Origin: origen } : {}),
+        ...(cookies ? { Cookie: cookies } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });

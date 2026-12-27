@@ -129,7 +129,7 @@ router.post(
 
 router.post(
   "/refresh-token",
-  body("refreshToken").isString().notEmpty(),
+  body("refreshToken").optional().isString().notEmpty(),
   validar,
   refreshSession,
 );
