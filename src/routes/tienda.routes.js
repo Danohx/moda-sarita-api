@@ -11,6 +11,7 @@ import {
   getPerfil,
   patchDireccionPrincipal,
   patchPerfil,
+  patchUbicacionDireccion,
   postCancelarPedido,
   postDireccion,
   postPedido,
@@ -26,6 +27,7 @@ router.patch("/perfil", patchPerfil);
 router.get("/direcciones", getDirecciones);
 router.post("/direcciones", postDireccion);
 router.patch("/direcciones/:id/principal", patchDireccionPrincipal);
+router.patch("/direcciones/:id/ubicacion", patchUbicacionDireccion);
 router.delete("/direcciones/:id", deleteDireccion);
 
 router.get("/credito", getCredito);

@@ -1,3 +1,5 @@
+import { normalizarUbicacion } from "../services/zonasEntrega.service.js";
+
 function validationError(message, code = "VALIDATION") {
   const error = new Error(message);
   error.code = code;
@@ -230,7 +232,7 @@ export async function listDireccionesTienda(db, usuarioId) {
     const customer = await ensureClienteForUser(client, usuarioId);
     const { rows } = await client.query(
       `
-        SELECT *
+        SELECT *, latitud::float8 AS latitud, longitud::float8 AS longitud
         FROM clientes.direcciones
         WHERE cliente_id = $1::uuid
         ORDER BY es_principal DESC, id DESC
@@ -249,6 +251,7 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
     const estado = normalizeText(payload.estado, { required: true, field: "Estado" });
     const codigoPostal = normalizeText(payload.codigo_postal, { required: true, field: "Código postal" });
     const principalRequested = Boolean(payload.es_principal);
+    const ubicacion = normalizarUbicacion(payload.latitud, payload.longitud);
 
     const { rows: countRows } = await client.query(
       `SELECT count(*)::int AS total FROM clientes.direcciones WHERE cliente_id = $1::uuid`,
@@ -267,9 +270,10 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
       `
         INSERT INTO clientes.direcciones (
           cliente_id, calle, numero_exterior, numero_interior, colonia,
-          ciudad, estado, codigo_postal, referencias, es_principal
+          ciudad, estado, codigo_postal, referencias, es_principal,
+          latitud, longitud
         )
-        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING *
       `,
       [
@@ -283,8 +287,26 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
         codigoPostal,
         normalizeText(payload.referencias),
         shouldBePrincipal,
+        ubicacion?.latitud ?? null,
+        ubicacion?.longitud ?? null,
       ],
     );
+    return rows[0];
+  });
+}
+
+export async function setUbicacionDireccionTienda(db, usuarioId, direccionId, payload = {}) {
+  const ubicacion = normalizarUbicacion(payload.latitud, payload.longitud);
+  if (!ubicacion) throw validationError("Marca tu domicilio en el mapa.");
+
+  return withTransaction(db, async (client) => {
+    const customer = await ensureClienteForUser(client, usuarioId);
+    const { rows } = await client.query(
+      `UPDATE clientes.direcciones SET latitud = $3, longitud = $4
+       WHERE id = $1::uuid AND cliente_id = $2::uuid RETURNING *`,
+      [direccionId, customer.id, ubicacion.latitud, ubicacion.longitud],
+    );
+    if (!rows[0]) throw validationError("Dirección no encontrada.", "NOT_FOUND");
     return rows[0];
   });
 }

@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import { getConfigCheckout } from "../services/configuracion.service.js";
+import { mercadoPagoDisponible } from "../services/mercadoPago.service.js";
+import { buscarZona } from "../services/zonasEntrega.service.js";
+import { listarZonas } from "./zonasEntrega.model.js";
 import {
   crearCreditoEnTransaccion,
   obtenerParametrosCredito,
@@ -592,7 +595,30 @@ export async function calcularCupon(
   };
 }
 
-function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config }) {
+/** Sin zonas activas se entrega en cualquier lugar con el costo general. */
+function resolverZona(zonas, direccion) {
+  if (zonas.length === 0) return null;
+
+  if (direccion.latitud === null || direccion.longitud === null) {
+    throw checkoutError(
+      "Marca tu domicilio en el mapa para calcular el envío.",
+      409,
+      "LOCATION_REQUIRED",
+    );
+  }
+
+  const zona = buscarZona(zonas, direccion.latitud, direccion.longitud);
+  if (!zona) {
+    throw checkoutError(
+      "Aún no entregamos en ese domicilio. Puedes recoger tu pedido en la tienda.",
+      409,
+      "OUT_OF_DELIVERY_ZONE",
+    );
+  }
+  return zona;
+}
+
+function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config, zona }) {
   if (!config.habilitado) {
     throw checkoutError(
       "El checkout se encuentra temporalmente deshabilitado.",
@@ -633,7 +659,9 @@ function calcularCostoEnvio({ tipoEntrega, subtotal, descuento, config }) {
       subtotalNeto >= config.envioGratisDesde;
 
     return {
-      costoEnvio: envioGratis ? 0 : money(config.costoEnvioDomicilio),
+      costoEnvio: envioGratis
+        ? 0
+        : money(zona ? zona.costo_envio : config.costoEnvioDomicilio),
 
       envioGratis,
       subtotalNeto,
@@ -793,13 +821,19 @@ export async function crearPedidoWeb(
     }
 
     const paymentConfig = await getMetodoPagoWeb(client, metodo);
-    if (!paymentConfig || paymentConfig.activo_web !== true) {
+    const conMercadoPago = metodo === "MERCADO_PAGO";
+    if (
+      !paymentConfig ||
+      paymentConfig.activo_web !== true ||
+      (conMercadoPago && !mercadoPagoDisponible())
+    ) {
       throw checkoutError(
         "El método de pago no está disponible en la tienda web.",
       );
     }
 
     if (
+      !conMercadoPago &&
       paymentConfig.requiere_referencia === true &&
       !String(referencia_externa || "").trim()
     ) {
@@ -887,11 +921,16 @@ export async function crearPedidoWeb(
     );
     const checkoutConfig = await getConfigCheckout(client);
 
+    const zona = direccion
+      ? resolverZona(await listarZonas(client, { soloActivas: true }), direccion)
+      : null;
+
     const envio = calcularCostoEnvio({
       tipoEntrega,
       subtotal,
       descuento: coupon.descuento,
       config: checkoutConfig,
+      zona,
     });
 
     const costoEnvio = envio.costoEnvio;
@@ -1027,9 +1066,12 @@ export async function crearPedidoWeb(
           ciudad,
           estado,
           codigo_postal,
-          referencias
+          referencias,
+          latitud,
+          longitud,
+          zona_entrega
         )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
       `,
         [
           pedido.id,
@@ -1043,6 +1085,9 @@ export async function crearPedidoWeb(
           direccion.estado,
           direccion.codigo_postal,
           direccion.referencias,
+          direccion.latitud,
+          direccion.longitud,
+          zona?.nombre ?? null,
         ],
       );
     }
@@ -1196,7 +1241,9 @@ export async function crearPedidoWeb(
           pedido.id,
           total,
           metodo,
-          referencia_externa ? String(referencia_externa).trim() : null,
+          referencia_externa && !conMercadoPago
+            ? String(referencia_externa).trim()
+            : null,
         ],
       );
     }
@@ -1243,7 +1290,7 @@ export async function confirmarPedidoWeb(
     await client.query("BEGIN");
 
     await client.query("SELECT set_config('app.user_id', $1, true)", [
-      usuarioId,
+      usuarioId ? String(usuarioId) : "",
     ]);
 
     const { rows: pedidoRows } = await client.query(

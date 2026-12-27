@@ -289,7 +289,8 @@ export async function getPedidoDetalleAdmin(db, pedidoId) {
   const { rows: direccionRows } = await db.query(
     `
       SELECT nombre_destinatario, telefono, calle, numero_exterior,
-             numero_interior, colonia, ciudad, estado, codigo_postal, referencias
+             numero_interior, colonia, ciudad, estado, codigo_postal, referencias,
+             latitud::float8 AS latitud, longitud::float8 AS longitud, zona_entrega
       FROM ventas.direcciones_pedido
       WHERE pedido_id = $1::uuid
     `,

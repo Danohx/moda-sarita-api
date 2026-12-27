@@ -1,3 +1,4 @@
+import { mercadoPagoDisponible } from "../services/mercadoPago.service.js";
 function normalizeModulo(modulo) {
   if (!modulo) return null;
   return String(modulo).trim().toUpperCase();
@@ -202,7 +203,10 @@ export async function listMetodosPagoWeb(db) {
     FROM configuracion.v_metodos_pago_web_activos;
   `);
 
-  return rows;
+  // La referencia de Mercado Pago la pone la API, no la clienta.
+  return rows
+    .filter((m) => m.codigo !== "MERCADO_PAGO" || mercadoPagoDisponible())
+    .map((m) => (m.codigo === "MERCADO_PAGO" ? { ...m, requiere_referencia: false } : m));
 }
 
 export async function updateMetodoPago(db, codigo, payload, usuarioId = null) {

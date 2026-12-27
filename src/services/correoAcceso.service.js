@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { escapeHtml } from "../utils/html.util.js";
 
 function plantilla({ antetitulo, titulo, texto, boton, enlace, aviso, pie }) {
   return `
@@ -41,6 +42,23 @@ async function enviar(destinatario, subject, html) {
     subject,
     html,
   });
+}
+
+/** Un cobro de Mercado Pago que el sistema no pudo ligar solo a su pedido. */
+export function enviarAlertaCobro({ folio, orden, monto, motivo }) {
+  return enviar(
+    process.env.CONTACTO_ADMIN_EMAIL || process.env.EMAIL_USER,
+    `Revisar cobro del pedido #${folio} - Moda Sarita`,
+    plantilla({
+      antetitulo: "Cobro por revisar",
+      titulo: `Pedido #${escapeHtml(folio)}`,
+      texto: `${escapeHtml(motivo)} Orden de Mercado Pago: <strong>${escapeHtml(orden)}</strong>, por $${escapeHtml(monto)}.`,
+      boton: "Abrir Mercado Pago",
+      enlace: "https://www.mercadopago.com.mx/activities",
+      aviso: "Decide si se entrega el pedido o si se devuelve el dinero desde Mercado Pago.",
+      pie: "Aviso automático del sistema de Moda Sarita.",
+    }),
+  );
 }
 
 export function enviarVerificacionCorreo(destinatario, token) {

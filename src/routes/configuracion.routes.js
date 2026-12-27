@@ -20,10 +20,27 @@ import {
   patchMetodoPago,
 } from "../controllers/configuracion.controller.js";
 
+import {
+  deleteZona,
+  getZonasAdmin,
+  getZonasTienda,
+  postZona,
+  putZona,
+} from "../controllers/zonasEntrega.controller.js";
+
 const router = Router();
 
 router.get("/tienda/parametros", usePublicDb, getParametrosPublicos);
 router.get("/tienda/metodos-pago/web", usePublicDb, getMetodosPagoWeb);
+router.get("/tienda/zonas-entrega", usePublicDb, getZonasTienda);
+
+const verAjustes = [useInternalDb, requireAuth, requirePermission("configuracion.ajustes.view")];
+const editarAjustes = [useInternalDb, requireAuth, requirePermission("configuracion.ajustes.manage")];
+
+router.get("/admin/zonas-entrega", verAjustes, getZonasAdmin);
+router.post("/admin/zonas-entrega", editarAjustes, postZona);
+router.put("/admin/zonas-entrega/:id", editarAjustes, putZona);
+router.delete("/admin/zonas-entrega/:id", editarAjustes, deleteZona);
 
 router.get(
   "/pos/metodos-pago",

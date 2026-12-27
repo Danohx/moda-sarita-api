@@ -10,11 +10,15 @@ import {
   listMovimientosCreditoTienda,
   listPedidosWebCliente,
   setDireccionPrincipalTienda,
+  setUbicacionDireccionTienda,
   updatePerfilTienda,
 } from "../models/tienda.model.js";
+import { cerrarCobro } from "../services/cobroPedidos.service.js";
 
 function handleError(res, error, fallback) {
   console.error(fallback, error);
+
+  if (error?.status) return res.status(error.status).json({ ok: false, msg: error.message, code: error.code });
 
   const code = error?.code;
   if (code === "UNAUTHORIZED") return res.status(401).json({ ok: false, msg: error.message });
@@ -72,6 +76,15 @@ export async function patchDireccionPrincipal(req, res) {
     return res.json({ ok: true, msg: "Dirección principal actualizada", data });
   } catch (error) {
     return handleError(res, error, "Error actualizando la dirección principal");
+  }
+}
+
+export async function patchUbicacionDireccion(req, res) {
+  try {
+    const data = await setUbicacionDireccionTienda(req.db, req.user.id, req.params.id, req.body);
+    return res.json({ ok: true, msg: "Ubicación guardada", data });
+  } catch (error) {
+    return handleError(res, error, "Error guardando la ubicación");
   }
 }
 
@@ -135,6 +148,7 @@ export async function postPedido(req, res) {
 
 export async function postCancelarPedido(req, res) {
   try {
+    await cerrarCobro(req.db, req.params.id, req.user.id);
     const data = await cancelPedidoWebCliente(
       req.db,
       req.user.id,
