@@ -22,7 +22,9 @@ import {
   patchMiDireccionPrincipal,
   patchMiPerfil,
   postMiDireccion,
+  postMiContrasena,
   postMiPagoCreditoTransferencia,
+  postMiTransferencia,
 } from "../controllers/cuenta.controller.js";
 import { postAlexaWidgetTarget } from "../controllers/alexaSync.controller.js";
 
@@ -80,6 +82,14 @@ router.patch(
     .matches(/^\+?[0-9\s-]{7,20}$/),
   validar,
   patchMiPerfil,
+);
+
+router.post(
+  "/contrasena",
+  body("actual").isString().notEmpty(),
+  body("nueva").isString().notEmpty(),
+  validar,
+  postMiContrasena,
 );
 
 router.get("/direcciones", getMisDirecciones);
@@ -199,6 +209,16 @@ router.get(
   param("pedidoId").isUUID(),
   validar,
   getMiPedido,
+);
+router.post(
+  "/pedidos/:pedidoId/transferencia",
+  param("pedidoId").isUUID(),
+  body("referencia")
+    .isString()
+    .trim()
+    .matches(/^[A-Za-z0-9 -]{4,60}$/),
+  validar,
+  postMiTransferencia,
 );
 router.post("/alexa/widget-target", postAlexaWidgetTarget);
 

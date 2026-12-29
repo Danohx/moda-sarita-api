@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { getConfigCheckout } from "../services/configuracion.service.js";
+import { getConfigCheckout, METODOS_SIN_COBRO_WEB } from "../services/configuracion.service.js";
 import { mercadoPagoDisponible } from "../services/mercadoPago.service.js";
 import { buscarZona } from "../services/zonasEntrega.service.js";
 import { listarZonas } from "./zonasEntrega.model.js";
@@ -825,6 +825,7 @@ export async function crearPedidoWeb(
     if (
       !paymentConfig ||
       paymentConfig.activo_web !== true ||
+      METODOS_SIN_COBRO_WEB.includes(metodo) ||
       (conMercadoPago && !mercadoPagoDisponible())
     ) {
       throw checkoutError(
@@ -834,6 +835,7 @@ export async function crearPedidoWeb(
 
     if (
       !conMercadoPago &&
+      metodo !== "TRANSFERENCIA" &&
       paymentConfig.requiere_referencia === true &&
       !String(referencia_externa || "").trim()
     ) {
@@ -1230,6 +1232,12 @@ export async function crearPedidoWeb(
       );
       pagoEstado = "FINANCIADO";
     } else {
+      // La clienta escribe el folio como concepto de su transferencia; la clave
+      // de rastreo la avisa después, desde su cuenta.
+      let referenciaInicial = normalizeOptional(referencia_externa);
+      if (conMercadoPago) referenciaInicial = null;
+      else if (metodo === "TRANSFERENCIA") referenciaInicial = `PED-${pedido.folio}`;
+
       await client.query(
         `
           INSERT INTO ventas.pagos (
@@ -1241,9 +1249,7 @@ export async function crearPedidoWeb(
           pedido.id,
           total,
           metodo,
-          referencia_externa && !conMercadoPago
-            ? String(referencia_externa).trim()
-            : null,
+          referenciaInicial,
         ],
       );
     }
@@ -1325,7 +1331,9 @@ export async function confirmarPedidoWeb(
     }
 
     if (pedido.estado === "PAGADO") {
-      const result = await getCheckoutResultByPedidoId(client, pedido.id);
+      const result = await getCheckoutResultByPedidoId(client, pedido.id, {
+        replayed: true,
+      });
       await client.query("COMMIT");
       return result;
     }
@@ -1655,7 +1663,9 @@ export async function cancelarPedidoWeb(
     }
 
     if (pedido.estado === "CANCELADO") {
-      const result = await getCheckoutResultByPedidoId(client, pedido.id);
+      const result = await getCheckoutResultByPedidoId(client, pedido.id, {
+        replayed: true,
+      });
 
       await client.query("COMMIT");
       return result;

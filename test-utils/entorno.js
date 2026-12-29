@@ -3,6 +3,7 @@
 import "dotenv/config";
 import { mock } from "node:test";
 import nodemailer from "nodemailer";
+import { Resend } from "resend";
 import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
 
@@ -82,6 +83,13 @@ export async function crearEntorno() {
       return { messageId: "prueba" };
     },
   }));
+
+  // Resend usa la red directamente: sin esto, las pruebas mandarían correos reales.
+  const avisos = [];
+  mock.method(Resend.prototype, "post", async (ruta, mensaje) => {
+    avisos.push(mensaje);
+    return { data: { id: "prueba" }, error: null };
+  });
 
   const servidor = app.listen(0);
   await new Promise((ok) => servidor.once("listening", ok));
@@ -176,7 +184,7 @@ export async function crearEntorno() {
   }
 
   return {
-    base, pedir, query, correos, correo, PASSWORD, correoNuevo, ipNueva,
+    base, pedir, query, correos, avisos, correo, PASSWORD, correoNuevo, ipNueva,
     crearRol, idRol, crearUsuario, entrar, cerrar,
   };
 }

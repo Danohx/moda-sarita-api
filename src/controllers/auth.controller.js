@@ -35,7 +35,7 @@ import {
   usaCookies,
 } from "../services/cookiesSesion.service.js";
 
-const passwordRegex =
+export const passwordRegex =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&.#_-])[A-Za-z\d@$!%*?&.#_-]{8,}$/;
 
 const HORA = 60 * 60 * 1000;

@@ -1,4 +1,7 @@
+import bcrypt from "bcryptjs";
 import { obtenerCreditosCliente } from "./credito.model.js";
+import { getHorasReservaWeb } from "../services/configuracion.service.js";
+import { normalizarUbicacion } from "../services/zonasEntrega.service.js";
 
 function modelError(message, status = 400, code = "VALIDATION") {
   const error = new Error(message);
@@ -402,6 +405,12 @@ export async function actualizarMiDireccion(
       throw modelError("Dirección no encontrada.", 404, "NOT_FOUND");
     }
 
+    const cambiaUbicacion =
+      payload.latitud !== undefined || payload.longitud !== undefined;
+    const ubicacion = cambiaUbicacion
+      ? normalizarUbicacion(payload.latitud, payload.longitud)
+      : current;
+
     if (payload.es_principal === true) {
       await client.query(
         `UPDATE clientes.direcciones SET es_principal = false WHERE cliente_id = $1`,
@@ -421,7 +430,9 @@ export async function actualizarMiDireccion(
           estado = $8,
           codigo_postal = $9,
           referencias = $10,
-          es_principal = $11
+          es_principal = $11,
+          latitud = $12,
+          longitud = $13
         WHERE id = $1::uuid AND cliente_id = $2::uuid
         RETURNING *
       `,
@@ -453,6 +464,8 @@ export async function actualizarMiDireccion(
           ? current.referencias
           : nullableText(payload.referencias),
         payload.es_principal === true ? true : current.es_principal,
+        ubicacion?.latitud ?? null,
+        ubicacion?.longitud ?? null,
       ],
     );
 
@@ -1047,7 +1060,18 @@ export async function listarMisPedidos(
           SELECT COALESCE(SUM(d.cantidad), 0)::int
           FROM ventas.detalles_pedido d
           WHERE d.pedido_id = vpr.id
-        ) AS items_count
+        ) AS items_count,
+        CASE
+          WHEN EXISTS (SELECT 1 FROM clientes.creditos cr WHERE cr.pedido_id = vpr.id)
+            THEN 'FINANCIADO'
+          ELSE (
+            SELECT pg.estado::text
+            FROM ventas.pagos pg
+            WHERE pg.pedido_id = vpr.id
+            ORDER BY pg.fecha_pago DESC, pg.id DESC
+            LIMIT 1
+          )
+        END AS pago_estado
       FROM ventas.v_pedidos_resumen vpr
       WHERE ${where}
       ORDER BY vpr.fecha_creacion DESC, vpr.folio DESC
@@ -1178,6 +1202,13 @@ export async function obtenerMiPedido(db, usuarioId, pedidoId, { pagosLimit = 4 
 
   pedido.direccion = direccionResult.rows[0] || null;
 
+  const horasReserva =
+    pedido.tipo === "WEB" && pedido.estado === "PENDIENTE" ? await getHorasReservaWeb(db) : 0;
+  pedido.fecha_limite_pago =
+    horasReserva > 0
+      ? new Date(new Date(pedido.fecha_creacion).getTime() + horasReserva * 3_600_000).toISOString()
+      : null;
+
   const creditoResult = await db.query(
     `
       SELECT
@@ -1200,4 +1231,51 @@ export async function obtenerMiPedido(db, usuarioId, pedidoId, { pagosLimit = 4 
     pagos_pagination: pagosData ?? { total: 0, limit: pagosLimit, offset: 0, hasMore: false },
     credito: creditoResult.rows[0] || null,
   };
+}
+
+/** La clienta avisa que ya transfirió. El pago sigue pendiente hasta que el panel lo confirma. */
+export async function avisarMiTransferencia(db, usuarioId, pedidoId, rastreo) {
+  const cliente = await requireCliente(db, usuarioId);
+  const { rows: pedidos } = await db.query(
+    `SELECT id, folio FROM ventas.pedidos
+     WHERE id = $1::uuid AND cliente_id = $2::uuid AND tipo = 'WEB'`,
+    [pedidoId, cliente.id],
+  );
+  if (!pedidos[0]) throw modelError("Pedido no encontrado.", 404, "NOT_FOUND");
+
+  const { rows } = await db.query(
+    `
+      UPDATE ventas.pagos pg
+      SET referencia_externa =
+        CASE WHEN pg.concepto = 'ENGANCHE_CREDITO' THEN 'ENG-CRED-WEB-' ELSE 'PED-' END
+        || p.folio || ' · Rastreo ' || $2::text
+      FROM ventas.pedidos p
+      WHERE p.id = pg.pedido_id
+        AND p.id = $1::uuid
+        AND p.estado = 'PENDIENTE'
+        AND pg.estado = 'PENDIENTE'
+        AND pg.metodo = 'TRANSFERENCIA'
+      RETURNING pg.referencia_externa
+    `,
+    [pedidoId, rastreo],
+  );
+  if (!rows[0])
+    throw modelError("Este pedido no tiene una transferencia pendiente.", 409, "CONFLICT");
+  return rows[0];
+}
+
+export async function obtenerMisCredenciales(db, usuarioId) {
+  const { rows } = await db.query(
+    `SELECT id, email, password_hash FROM seguridad.usuarios WHERE id = $1::uuid AND activo = true`,
+    [usuarioId],
+  );
+  return rows[0] || null;
+}
+
+/** Un trigger de la base cierra todas las sesiones al cambiar la contraseña. */
+export async function cambiarMiContrasena(db, usuarioId, nueva) {
+  await db.query(
+    `UPDATE seguridad.usuarios SET password_hash = $2 WHERE id = $1::uuid`,
+    [usuarioId, await bcrypt.hash(nueva, 10)],
+  );
 }

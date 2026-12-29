@@ -205,6 +205,9 @@ export async function getHorasReservaWeb(db) {
   return Math.max(0, horas);
 }
 
+/** Métodos que la tienda no puede cobrar: no hay pasarela conectada para ellos. */
+export const METODOS_SIN_COBRO_WEB = ["TARJETA_CREDITO", "TARJETA_DEBITO", "PAYPAL"];
+
 /**
  * Motivo de un ajuste de inventario. Devuelve null si falta y Ajustes lo exige.
  */
