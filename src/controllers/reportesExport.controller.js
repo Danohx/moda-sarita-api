@@ -23,7 +23,13 @@ import {
   getFinancieroPorMetodoPago,
   getResumenCortesCaja,
   getCortesCajaDetalle,
+  getResumenCupones,
+  getCuponesDetalle,
 } from "../models/reportes.model.js";
+import {
+  ocultarSinPermiso,
+  tienePermiso,
+} from "../services/permisosReportes.service.js";
 import { generarReporteExcelBuffer } from "../utils/export/reportesExcel.js";
 import { generarReportePdfBuffer } from "../utils/pdf/reportesPdf.js";
 
@@ -36,6 +42,7 @@ const REPORTES_VALIDOS = new Set([
   "apartados",
   "financiero",
   "cortes",
+  "cupones",
 ]);
 
 const PERMISOS_POR_REPORTE = {
@@ -47,6 +54,7 @@ const PERMISOS_POR_REPORTE = {
   apartados: "reportes.apartados.view",
   financiero: "reportes.financiero.view",
   cortes: "reportes.cortes.view",
+  cupones: "reportes.marketing.view",
 };
 
 const TITULOS = {
@@ -58,31 +66,8 @@ const TITULOS = {
   apartados: "Reporte de apartados",
   financiero: "Reporte financiero",
   cortes: "Reporte de cortes de caja",
+  cupones: "Reporte de cupones",
 };
-
-const CAMPOS_COSTOS = new Set([
-  "precio_costo",
-  "valor_costo",
-  "valor_inventario",
-  "costo_total",
-  "costo_total_estimado",
-  "costo_unitario_actual",
-  "costo_unitario_historico",
-  "costo_unitario_reporte",
-  "fuente_costo",
-]);
-
-const CAMPOS_GANANCIAS = new Set([
-  "utilidad",
-  "utilidad_estimada",
-  "margen_porcentaje",
-  "margen_estimado_porcentaje",
-  "margen_potencial",
-]);
-
-function hasPermission(req, permiso) {
-  return Array.isArray(req.user?.permisos) && req.user.permisos.includes(permiso);
-}
 
 function getUserId(req) {
   return req.user?.id || req.user?.userId || req.user?.sub || null;
@@ -120,45 +105,21 @@ function buildFileName(reporte, filters, extension) {
   return `reporte-${name}-${filters.from}-${filters.to}.${extension}`;
 }
 
-function redactRow(row, req) {
-  if (!row || typeof row !== "object" || Array.isArray(row)) return row;
-
-  const canSeeCosts = hasPermission(req, "reportes.costos.view");
-  const canSeeProfit = hasPermission(req, "reportes.ganancias.view");
-  const clean = { ...row };
-
-  for (const key of Object.keys(clean)) {
-    if (!canSeeCosts && CAMPOS_COSTOS.has(key)) {
-      delete clean[key];
-    }
-
-    if (!canSeeProfit && CAMPOS_GANANCIAS.has(key)) {
-      delete clean[key];
-    }
-  }
-
-  return clean;
-}
-
-function redactRows(rowsOrRow, req) {
-  if (Array.isArray(rowsOrRow)) return rowsOrRow.map((row) => redactRow(row, req));
-  return redactRow(rowsOrRow, req);
-}
-
 function redactSections(secciones, req) {
   return secciones.map((section) => ({
     ...section,
-    rows: redactRows(section.rows, req),
+    rows: ocultarSinPermiso(section.rows, req.user),
   }));
 }
 
-async function getExportData(db, reporte, filters) {
+async function getExportData(db, reporte, filters, user) {
   if (reporte === "ventas") {
+    const verEmpleados = tienePermiso(user, "reportes.empleados.view");
     const [resumen, tendencia, metodosPago, empleados] = await Promise.all([
       getResumenVentas(db, filters),
       getTendenciaVentas(db, filters),
       getVentasPorMetodoPago(db, filters),
-      getVentasPorEmpleado(db, filters),
+      verEmpleados ? getVentasPorEmpleado(db, filters) : [],
     ]);
 
     return {
@@ -167,7 +128,9 @@ async function getExportData(db, reporte, filters) {
         { title: "Resumen ventas", rows: resumen },
         { title: "Tendencia", rows: tendencia },
         { title: "Métodos de pago", rows: metodosPago },
-        { title: "Ventas por empleado", rows: empleados },
+        ...(verEmpleados
+          ? [{ title: "Ventas por empleado", rows: empleados }]
+          : []),
       ],
     };
   }
@@ -268,6 +231,21 @@ async function getExportData(db, reporte, filters) {
     };
   }
 
+  if (reporte === "cupones") {
+    const [resumen, detalle] = await Promise.all([
+      getResumenCupones(db, filters),
+      getCuponesDetalle(db, filters),
+    ]);
+
+    return {
+      titulo: TITULOS.cupones,
+      secciones: [
+        { title: "Resumen cupones", rows: resumen },
+        { title: "Detalle cupones", rows: detalle },
+      ],
+    };
+  }
+
   const [resumen, detalle] = await Promise.all([
     getResumenCortesCaja(db, filters),
     getCortesCajaDetalle(db, filters),
@@ -302,7 +280,7 @@ export async function exportReporteExcel(req, res) {
 
   const permisoReporte = PERMISOS_POR_REPORTE[reporte];
 
-  if (permisoReporte && !hasPermission(req, permisoReporte)) {
+  if (permisoReporte && !tienePermiso(req.user, permisoReporte)) {
     return res.status(403).json({
       ok: false,
       msg: "No tienes permiso para exportar este reporte",
@@ -313,7 +291,7 @@ export async function exportReporteExcel(req, res) {
   const archivoNombre = buildFileName(reporte, filters, "xlsx");
 
   try {
-    const exportData = await getExportData(req.db, reporte, filters);
+    const exportData = await getExportData(req.db, reporte, filters, req.user);
     const secciones = redactSections(exportData.secciones, req);
 
     const { buffer, totalRegistros } = await generarReporteExcelBuffer({
@@ -363,7 +341,6 @@ export async function exportReporteExcel(req, res) {
     return res.status(500).json({
       ok: false,
       msg: "Error exportando reporte a Excel",
-      detail: err.message,
     });
   }
 }
@@ -381,7 +358,7 @@ export async function exportReportePdf(req, res) {
 
   const permisoReporte = PERMISOS_POR_REPORTE[reporte];
 
-  if (permisoReporte && !hasPermission(req, permisoReporte)) {
+  if (permisoReporte && !tienePermiso(req.user, permisoReporte)) {
     return res.status(403).json({
       ok: false,
       msg: "No tienes permiso para exportar este reporte",
@@ -392,7 +369,7 @@ export async function exportReportePdf(req, res) {
   const archivoNombre = buildFileName(reporte, filters, "pdf");
 
   try {
-    const exportData = await getExportData(req.db, reporte, filters);
+    const exportData = await getExportData(req.db, reporte, filters, req.user);
     const secciones = redactSections(exportData.secciones, req);
 
     const { buffer, totalRegistros } = await generarReportePdfBuffer({
@@ -439,7 +416,6 @@ export async function exportReportePdf(req, res) {
     return res.status(500).json({
       ok: false,
       msg: "Error exportando reporte a PDF",
-      detail: err.message,
     });
   }
 }

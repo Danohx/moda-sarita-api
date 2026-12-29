@@ -25,6 +25,9 @@ import {
   getReporteFinancieroMetodosPago,
   getReporteCortesResumen,
   getReporteCortesDetalle,
+  getReporteCuponesResumen,
+  getReporteCuponesDetalle,
+  getReporteFiltros,
   getReporteExportaciones,
 } from "../controllers/reportes.controller.js";
 import { exportReporteExcel, exportReportePdf } from "../controllers/reportesExport.controller.js";
@@ -153,6 +156,20 @@ router.get(
   requirePermission("reportes.cortes.view"),
   getReporteCortesDetalle,
 );
+
+router.get(
+  "/cupones/resumen",
+  requirePermission("reportes.marketing.view"),
+  getReporteCuponesResumen,
+);
+router.get(
+  "/cupones/detalle",
+  requirePermission("reportes.marketing.view"),
+  getReporteCuponesDetalle,
+);
+
+// Cada lista se entrega solo a quien puede usar ese filtro.
+router.get("/filtros", getReporteFiltros);
 
 router.get(
   "/exportaciones",

@@ -1,5 +1,6 @@
 // src/utils/export/reportesExcel.js
 import ExcelJS from "exceljs";
+import { AGRUPACIONES, columnasDe, formatearFecha } from "./columnas.js";
 
 const BRAND = {
   dark: "221019",
@@ -13,26 +14,6 @@ const BRAND = {
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function formatDate(value) {
-  if (!value) return "N/A";
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-
-  return new Intl.DateTimeFormat("es-MX", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(date);
-}
-
-function humanizeKey(key) {
-  return String(key)
-    .replace(/_/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^./, (letter) => letter.toUpperCase());
 }
 
 function safeSheetName(name) {
@@ -49,51 +30,25 @@ function normalizeRows(rowsOrRow) {
   return [];
 }
 
-function collectKeys(rows) {
-  const keys = [];
-  const seen = new Set();
+const FORMATOS = {
+  dinero: '"$"#,##0.00;[Red]-"$"#,##0.00',
+  numero: "#,##0",
+  porcentaje: '0.00"%"',
+};
 
-  for (const row of rows) {
-    for (const key of Object.keys(row)) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    }
-  }
-
-  return keys;
+// El tipo lo decide la columna: un teléfono o un SKU nunca se vuelve número.
+function valorCelda(valor, tipo) {
+  if (valor === null || valor === undefined) return "";
+  if (tipo === "fecha") return formatearFecha(valor);
+  if (tipo === "texto")
+    return typeof valor === "boolean" ? (valor ? "Sí" : "No") : String(valor);
+  return Number(valor);
 }
 
-function normalizeCellValue(value) {
-  if (value === null || value === undefined) return "";
-
-  if (value instanceof Date) return value;
-
-  if (typeof value === "number") return value;
-
-  if (typeof value === "boolean") return value ? "Sí" : "No";
-
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-      const number = Number(trimmed);
-      return Number.isFinite(number) ? number : value;
-    }
-    return value;
-  }
-
-  if (typeof value === "object") {
-    return JSON.stringify(value);
-  }
-
-  return String(value);
-}
-
-function autoWidth(worksheet, keys) {
-  keys.forEach((key, index) => {
+function autoWidth(worksheet, columnas) {
+  columnas.forEach(({ titulo }, index) => {
     const column = worksheet.getColumn(index + 1);
-    let maxLength = humanizeKey(key).length;
+    let maxLength = titulo.length;
 
     column.eachCell({ includeEmpty: true }, (cell) => {
       const value = cell.value;
@@ -151,8 +106,8 @@ function addMetadataSheet(workbook, { titulo, reporte, filters, generatedAt, tot
     ["Reporte", reporte],
     ["Fecha inicio", filters.from],
     ["Fecha fin", filters.to],
-    ["Agrupación", filters.groupBy],
-    ["Generado", formatDate(generatedAt)],
+    ["Agrupación", AGRUPACIONES[filters.groupBy]],
+    ["Generado", formatearFecha(generatedAt)],
     ["Total registros", totalRegistros],
   ];
 
@@ -184,19 +139,22 @@ function addDataSheet(workbook, section) {
     return 0;
   }
 
-  const keys = collectKeys(rows);
-  sheet.addRow(keys.map(humanizeKey));
+  const columnas = columnasDe(section.title, rows);
+  sheet.addRow(columnas.map(({ titulo }) => titulo));
   styleHeaderRow(sheet.getRow(1));
 
   for (const row of rows) {
-    sheet.addRow(keys.map((key) => normalizeCellValue(row[key])));
+    sheet.addRow(columnas.map(({ clave, tipo }) => valorCelda(row[clave], tipo)));
   }
 
   styleBodyRows(sheet, 2);
-  autoWidth(sheet, keys);
+  autoWidth(sheet, columnas);
+  columnas.forEach(({ tipo }, index) => {
+    if (FORMATOS[tipo]) sheet.getColumn(index + 1).numFmt = FORMATOS[tipo];
+  });
   sheet.autoFilter = {
     from: { row: 1, column: 1 },
-    to: { row: 1, column: keys.length },
+    to: { row: 1, column: columnas.length },
   };
 
   return rows.length;
