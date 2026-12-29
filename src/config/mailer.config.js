@@ -24,3 +24,21 @@ export const enviarCorreo = async (destinatario, asunto, html) => {
     return false;
   }
 };
+
+/**
+ * Envía hasta 100 correos en una petición. La clave evita duplicados si se
+ * repite el mismo lote. No lanza errores: indica si conviene reintentar.
+ */
+export const enviarLote = async (mensajes, idempotencyKey) => {
+  try {
+    const { data, error } = await resend.batch.send(
+      mensajes.map((m) => ({ from: "Moda Sarita <comunicados@moda-sarita.com>", ...m })),
+      { idempotencyKey, batchValidation: "permissive" },
+    );
+    if (error)
+      return { ok: false, status: error.statusCode ?? null, tipo: error.name, error: error.message };
+    return { ok: true, ids: data?.data ?? [], errores: data?.errors ?? [] };
+  } catch (err) {
+    return { ok: false, status: null, error: err.message };
+  }
+};

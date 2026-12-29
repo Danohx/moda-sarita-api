@@ -1,4 +1,5 @@
 // src/models/marketing.model.js
+import { normalizarCriterios } from "../services/segmentos.service.js";
 
 function toNullableText(value) {
   if (value === undefined) return undefined;
@@ -48,6 +49,36 @@ function buildPagination({ limit, offset }) {
 }
 
 const ESTADOS_SUSCRIPCION = new Set(["ACTIVO", "BAJA", "BLOQUEADO"]);
+// Usos reales: los mismos pedidos que cuenta el checkout para el límite.
+const CUPONES = `(
+  SELECT
+    v.id, v.codigo, v.nombre, v.descripcion, v.tipo_descuento, v.valor,
+    v.monto_minimo_compra, v.fecha_inicio::text AS fecha_inicio, v.fecha_fin::text AS fecha_fin,
+    v.activo, v.canal, v.aplica_a, v.uso_maximo, u.usos AS usos_actuales,
+    v.uso_maximo_por_cliente, v.acumulable, v.solo_clientes_registrados, v.visible_admin,
+    v.creado_por, v.creado_por_email, v.actualizado_por, v.actualizado_por_email,
+    v.metadata, v.created_at, v.updated_at,
+    CASE
+      WHEN v.estado_calculado IN ('ACTIVO', 'AGOTADO') THEN
+        CASE WHEN u.usos >= v.uso_maximo THEN 'AGOTADO' ELSE 'ACTIVO' END
+      ELSE v.estado_calculado
+    END AS estado_calculado
+  FROM marketing.v_cupones_admin v
+  CROSS JOIN LATERAL (
+    SELECT COUNT(*)::int AS usos FROM ventas.pedidos p
+    WHERE p.cupon_id = v.id AND p.estado <> 'CANCELADO'
+  ) u
+) c`;
+
+/** El checkout y la caja solo aplican cupones al pedido completo. */
+function validarCupon({ tipo, valor, aplicaA, inicio, fin }) {
+  const error = (mensaje) => Object.assign(new Error(mensaje), { code: "VALIDATION" });
+  if (aplicaA && aplicaA !== "PEDIDO") throw error("Los cupones solo se aplican al pedido completo.");
+  if (tipo && !["PORCENTAJE", "MONTO_FIJO"].includes(tipo)) throw error("El tipo de descuento no es válido.");
+  if (tipo === "PORCENTAJE" && Number(valor) > 100) throw error("El porcentaje no puede ser mayor a 100 %.");
+  if (inicio && fin && fin < inicio) throw error("La fecha final no puede ser anterior a la inicial.");
+}
+
 const CANALES_CUPON = new Set(["POS", "WEB", "AMBOS"]);
 const APLICA_A_CUPON = new Set(["PEDIDO", "PRODUCTO", "CATEGORIA"]);
 const TIPOS_PLANTILLA = new Set(["MARKETING", "TRANSACCIONAL"]);
@@ -154,7 +185,7 @@ export async function obtenerSuscripcionPorId(db, id) {
     `
       SELECT *
       FROM marketing.v_suscripciones_admin
-      WHERE id = $1::uuid
+      WHERE id = $1::int
       LIMIT 1
     `,
     [id],
@@ -200,23 +231,6 @@ export async function crearSuscripcion(
         $7,
         $8::jsonb
       )
-      ON CONFLICT (lower(email))
-      DO UPDATE SET
-        nombre = EXCLUDED.nombre,
-        telefono = EXCLUDED.telefono,
-        origen = EXCLUDED.origen,
-        estado = EXCLUDED.estado,
-        acepta_marketing = EXCLUDED.acepta_marketing,
-        notas_admin = EXCLUDED.notas_admin,
-        metadata = EXCLUDED.metadata,
-        fecha_baja = CASE
-          WHEN EXCLUDED.estado = 'ACTIVO' THEN NULL
-          ELSE marketing.suscripciones.fecha_baja
-        END,
-        motivo_baja = CASE
-          WHEN EXCLUDED.estado = 'ACTIVO' THEN NULL
-          ELSE marketing.suscripciones.motivo_baja
-        END
       RETURNING id
     `,
     [
@@ -283,7 +297,7 @@ export async function actualizarSuscripcion(
     `
       UPDATE marketing.suscripciones
       SET ${sets.join(", ")}
-      WHERE id = $1::uuid
+      WHERE id = $1::int
       RETURNING id
     `,
     params,
@@ -301,26 +315,33 @@ export async function cambiarEstadoSuscripcion(
 ) {
   const estadoFinal = normalizeEnum(estado, ESTADOS_SUSCRIPCION, "estado");
 
+  const actual = await db.query("SELECT estado FROM marketing.suscripciones WHERE id = $1::int", [id]);
+  if (actual.rows[0]?.estado === "BLOQUEADO" && estadoFinal !== "BLOQUEADO") {
+    const err = new Error("Este correo rebotó o marcó un mensaje como no deseado: no se puede reactivar.");
+    err.code = "VALIDATION";
+    throw err;
+  }
+
   const { rows } = await db.query(
     `
       UPDATE marketing.suscripciones
       SET
-        estado = $2,
+        estado = $2::varchar,
         acepta_marketing = CASE
-          WHEN $2 = 'ACTIVO' THEN true
+          WHEN $2::varchar = 'ACTIVO' THEN true
           ELSE false
         END,
         fecha_baja = CASE
-          WHEN $2 = 'BAJA' THEN COALESCE(fecha_baja, now())
-          WHEN $2 = 'ACTIVO' THEN NULL
+          WHEN $2::varchar = 'BAJA' THEN COALESCE(fecha_baja, now())
+          WHEN $2::varchar = 'ACTIVO' THEN NULL
           ELSE fecha_baja
         END,
         motivo_baja = CASE
-          WHEN $2 = 'BAJA' THEN $3
-          WHEN $2 = 'ACTIVO' THEN NULL
+          WHEN $2::varchar = 'BAJA' THEN $3
+          WHEN $2::varchar = 'ACTIVO' THEN NULL
           ELSE motivo_baja
         END
-      WHERE id = $1::uuid
+      WHERE id = $1::int AND (estado <> 'BLOQUEADO' OR $2::varchar = 'BLOQUEADO')
       RETURNING id
     `,
     [id, estadoFinal, toNullableText(motivoBaja)],
@@ -373,7 +394,7 @@ export async function listarCupones(
   const countResult = await db.query(
     `
       SELECT count(*)::int AS total
-      FROM marketing.v_cupones_admin
+      FROM ${CUPONES}
       ${whereSql}
     `,
     params,
@@ -386,7 +407,7 @@ export async function listarCupones(
   const { rows } = await db.query(
     `
       SELECT *
-      FROM marketing.v_cupones_admin
+      FROM ${CUPONES}
       ${whereSql}
       ORDER BY created_at DESC
       LIMIT $${params.length - 1}
@@ -408,7 +429,7 @@ export async function obtenerCuponPorId(db, id) {
   const { rows } = await db.query(
     `
       SELECT *
-      FROM marketing.v_cupones_admin
+      FROM ${CUPONES}
       WHERE id = $1
       LIMIT 1
     `,
@@ -442,6 +463,14 @@ export async function crearCupon(
 ) {
   const canalFinal = normalizeEnum(canal, CANALES_CUPON, "canal");
   const aplicaAFinal = normalizeEnum(aplicaA, APLICA_A_CUPON, "aplica_a");
+
+  validarCupon({
+    tipo: String(tipoDescuento || "").trim().toUpperCase(),
+    valor,
+    aplicaA: aplicaAFinal,
+    inicio: String(fechaInicio),
+    fin: String(fechaFin),
+  });
 
   const codigoFinal = String(codigo || "")
     .trim()
@@ -542,6 +571,16 @@ export async function actualizarCupon(
 ) {
   const sets = [];
   const params = [id];
+
+  const actual = await obtenerCuponPorId(db, id);
+  if (!actual) return null;
+  validarCupon({
+    tipo: String(tipoDescuento ?? actual.tipo_descuento).trim().toUpperCase(),
+    valor: valor ?? actual.valor,
+    aplicaA: aplicaA === undefined ? null : String(aplicaA).toUpperCase(),
+    inicio: String(fechaInicio ?? actual.fecha_inicio),
+    fin: String(fechaFin ?? actual.fecha_fin),
+  });
 
   const addSet = (column, value, cast = "") => {
     params.push(value);
@@ -744,7 +783,7 @@ export async function crearSegmento(
     [
       String(nombre).trim(),
       toNullableText(descripcion),
-      JSON.stringify(parseJson(criterios)),
+      JSON.stringify(normalizarCriterios(criterios)),
       Boolean(activo),
       usuarioId,
       JSON.stringify(parseJson(metadata)),
@@ -780,7 +819,7 @@ export async function actualizarSegmento(
   }
 
   if (criterios !== undefined) {
-    params.push(JSON.stringify(parseJson(criterios)));
+    params.push(JSON.stringify(normalizarCriterios(criterios)));
     sets.push(`criterios = $${params.length}::jsonb`);
   }
 

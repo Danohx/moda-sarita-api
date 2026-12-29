@@ -1,5 +1,10 @@
 // src/utils/pdf/reportesPdf.js
 import PDFDocument from "pdfkit";
+import {
+  AGRUPACIONES,
+  columnasDe,
+  formatearFecha,
+} from "../export/columnas.js";
 
 const BRAND = {
   dark: "#221019",
@@ -19,55 +24,6 @@ const PAGE = {
   footerHeight: 22,
 };
 
-const MONEY_KEYS = new Set([
-  "ventas_totales",
-  "ingresos_confirmados",
-  "ticket_promedio",
-  "descuentos_totales",
-  "costo_envio_total",
-  "ingresos",
-  "total_vendido",
-  "valor_inventario",
-  "precio_costo",
-  "precio_venta",
-  "valor_costo",
-  "saldo_deudor_total",
-  "credito_total_autorizado",
-  "limite_credito",
-  "saldo_deudor",
-  "credito_disponible",
-  "total_apartado",
-  "total_pagado",
-  "saldo_pendiente",
-  "efectivo",
-  "tarjeta",
-  "transferencia",
-  "credito_tienda",
-  "otros",
-  "cuentas_por_cobrar",
-  "diferencia_cortes_total",
-  "total_sistema",
-  "total_real",
-  "diferencia_total",
-  "sobrantes",
-  "faltantes",
-  "fondo_inicial",
-  "diferencia",
-  "monto",
-  "total",
-]);
-
-const DATE_KEYS = new Set([
-  "periodo",
-  "ultima_compra",
-  "fecha_limite_apartado",
-  "fecha_creacion",
-  "inicio_turno",
-  "fin_turno",
-  "created_at",
-  "fecha_pago",
-]);
-
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -76,22 +32,6 @@ function normalizeRows(rowsOrRow) {
   if (Array.isArray(rowsOrRow)) return rowsOrRow.filter(isPlainObject);
   if (isPlainObject(rowsOrRow)) return [rowsOrRow];
   return [];
-}
-
-function collectKeys(rows) {
-  const keys = [];
-  const seen = new Set();
-
-  for (const row of rows) {
-    for (const key of Object.keys(row)) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    }
-  }
-
-  return keys;
 }
 
 function chunkArray(items, size) {
@@ -104,71 +44,19 @@ function chunkArray(items, size) {
   return chunks;
 }
 
-function humanizeKey(key) {
-  return String(key)
-    .replace(/_/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^./, (letter) => letter.toUpperCase());
-}
+const moneda = new Intl.NumberFormat("es-MX", {
+  style: "currency",
+  currency: "MXN",
+});
+const entero = new Intl.NumberFormat("es-MX");
 
-function formatDate(value) {
-  if (!value) return "N/A";
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-
-  return new Intl.DateTimeFormat("es-MX", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  }).format(date);
-}
-
-function formatDateTime(value) {
-  if (!value) return "N/A";
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-
-  return new Intl.DateTimeFormat("es-MX", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
-}
-
-function formatMoney(value) {
-  const number = Number(value ?? 0);
-
-  return new Intl.NumberFormat("es-MX", {
-    style: "currency",
-    currency: "MXN",
-  }).format(Number.isFinite(number) ? number : 0);
-}
-
-function formatCellValue(key, value) {
+function formatCellValue(value, tipo) {
   if (value === null || value === undefined) return "";
-  if (typeof value === "boolean") return value ? "Si" : "No";
-
-  if (MONEY_KEYS.has(key)) {
-    return formatMoney(value);
-  }
-
-  if (DATE_KEYS.has(key)) {
-    if (String(key).includes("turno") || String(key).includes("created_at")) {
-      return formatDateTime(value);
-    }
-
-    return formatDate(value);
-  }
-
-  if (value instanceof Date) return formatDateTime(value);
-
-  if (typeof value === "object") return JSON.stringify(value);
-
+  if (tipo === "dinero") return moneda.format(Number(value));
+  if (tipo === "numero") return entero.format(Number(value));
+  if (tipo === "porcentaje") return `${Number(value).toFixed(2)}%`;
+  if (tipo === "fecha") return formatearFecha(value);
+  if (typeof value === "boolean") return value ? "Sí" : "No";
   return String(value);
 }
 
@@ -230,6 +118,9 @@ function addPageHeader(doc, titulo) {
 function addFooter(doc) {
   const metrics = getPageMetrics(doc);
   const y = doc.page.height - 28;
+  // El pie va dentro del margen inferior: con el margen activo, PDFKit abriría
+  // una página nueva por cada texto.
+  doc.page.margins.bottom = 0;
 
   doc
     .moveTo(metrics.left, y - 8)
@@ -246,7 +137,7 @@ function addFooter(doc) {
       width: metrics.width / 2,
       align: "left",
     })
-    .text(`Pagina ${doc.bufferedPageRange().count}`, metrics.left, y, {
+    .text(`Página ${doc.bufferedPageRange().count}`, metrics.left, y, {
       width: metrics.width,
       align: "right",
     });
@@ -279,7 +170,7 @@ function addCover(doc, { titulo, reporte, filters, generatedAt, totalRegistros }
     .font("Helvetica")
     .fontSize(10)
     .fillColor(BRAND.text)
-    .text("Reporte administrativo generado desde el modulo de Reportes.", metrics.left + 34, metrics.top + 116, {
+    .text("Reporte administrativo generado desde el módulo de Reportes.", metrics.left + 34, metrics.top + 116, {
       width: metrics.width - 68,
     });
 
@@ -287,8 +178,8 @@ function addCover(doc, { titulo, reporte, filters, generatedAt, totalRegistros }
     ["Reporte", reporte],
     ["Fecha inicio", filters.from],
     ["Fecha fin", filters.to],
-    ["Agrupacion", filters.groupBy],
-    ["Generado", formatDateTime(generatedAt)],
+    ["Agrupación", AGRUPACIONES[filters.groupBy]],
+    ["Generado", formatearFecha(generatedAt)],
     ["Total registros", totalRegistros],
   ];
 
@@ -376,7 +267,7 @@ function drawTableHeader(doc, keys, x, y, colWidth, rowHeight) {
       .font("Helvetica-Bold")
       .fontSize(7.5)
       .fillColor(BRAND.white)
-      .text(humanizeKey(key), cellX + 5, y + 7, {
+      .text(key.titulo, cellX + 5, y + 7, {
         width: colWidth - 10,
         height: rowHeight - 10,
         ellipsis: true,
@@ -396,7 +287,7 @@ function drawTableRow(doc, row, keys, x, y, colWidth, rowHeight, rowIndex) {
 
   keys.forEach((key, index) => {
     const cellX = x + index * colWidth;
-    const value = formatCellValue(key, row[key]);
+    const value = formatCellValue(row[key.clave], key.tipo);
 
     doc
       .font("Helvetica")
@@ -457,8 +348,26 @@ function addSection(doc, section, titulo) {
     return;
   }
 
-  const keys = collectKeys(rows);
-  const keyChunks = chunkArray(keys, 6);
+  const columnas = columnasDe(section.title, rows);
+
+  // Un resumen de una sola fila se lee mejor como lista.
+  if (!Array.isArray(section.rows)) {
+    addTableChunk(
+      doc,
+      columnas.map(({ clave, titulo: concepto, tipo }) => ({
+        concepto,
+        valor: formatCellValue(rows[0][clave], tipo),
+      })),
+      [
+        { clave: "concepto", titulo: "Concepto", tipo: "texto" },
+        { clave: "valor", titulo: "Valor", tipo: "texto" },
+      ],
+      titulo,
+    );
+    return;
+  }
+
+  const keyChunks = chunkArray(columnas, 9);
 
   keyChunks.forEach((keysChunk, index) => {
     if (keyChunks.length > 1) {

@@ -1,5 +1,4 @@
 import {
-  cancelPedidoWebCliente,
   createDireccionTienda,
   createPedidoWeb,
   deleteDireccionTienda,
@@ -13,6 +12,8 @@ import {
   setUbicacionDireccionTienda,
   updatePerfilTienda,
 } from "../models/tienda.model.js";
+import { cancelarPedidoWeb } from "../models/checkout.model.js";
+import { programarCorreoPedido } from "../services/correoPedidos.service.js";
 import { cerrarCobro } from "../services/cobroPedidos.service.js";
 
 function handleError(res, error, fallback) {
@@ -31,7 +32,7 @@ function handleError(res, error, fallback) {
     return res.status(400).json({ ok: false, msg: error.message, detail: error.detail });
   }
 
-  return res.status(500).json({ ok: false, msg: fallback, detail: error?.message });
+  return res.status(500).json({ ok: false, msg: fallback });
 }
 
 export async function getPerfil(req, res) {
@@ -148,13 +149,21 @@ export async function postPedido(req, res) {
 
 export async function postCancelarPedido(req, res) {
   try {
-    await cerrarCobro(req.db, req.params.id, req.user.id);
-    const data = await cancelPedidoWebCliente(
-      req.db,
-      req.user.id,
-      req.params.id,
-      req.body?.motivo,
-    );
+    const { id } = req.params;
+    // Responde 404 si el pedido no es de esta clienta.
+    const { pedido } = await getPedidoWebCliente(req.db, req.user.id, id);
+    if (pedido.estado !== "PENDIENTE") {
+      return res.status(409).json({ ok: false, msg: "Solo puedes cancelar un pedido que aún no se paga." });
+    }
+
+    await cerrarCobro(req.db, id, req.user.id);
+    const motivo = String(req.body?.motivo ?? "").trim().slice(0, 500);
+    const cancelado = await cancelarPedidoWeb(req.db, id, req.user.id, {
+      motivo: motivo || "Cancelado por la clienta",
+    });
+    if (!cancelado.replayed) programarCorreoPedido(req.db, id, "CANCELADO");
+
+    const data = await getPedidoWebCliente(req.db, req.user.id, id);
     return res.json({ ok: true, msg: "Pedido cancelado", data });
   } catch (error) {
     return handleError(res, error, "Error cancelando el pedido");

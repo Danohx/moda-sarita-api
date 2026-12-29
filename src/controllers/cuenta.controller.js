@@ -1,6 +1,9 @@
+import bcrypt from "bcryptjs";
 import {
   actualizarMiDireccion,
   actualizarMiPerfil,
+  avisarMiTransferencia,
+  cambiarMiContrasena,
   crearMiDireccion,
   eliminarMiDireccion,
   establecerMiDireccionPrincipal,
@@ -17,7 +20,10 @@ import {
   obtenerMiCuenta,
   obtenerMiResumenPortal,
   obtenerMiPedido,
+  obtenerMisCredenciales,
 } from "../models/cuenta.model.js";
+import { descartarIntento, reservarIntento } from "../models/acceso.model.js";
+import { passwordRegex } from "./auth.controller.js";
 import { crearSolicitudTransferenciaCreditoCliente } from "../models/credito.model.js";
 
 function handleError(res, error, fallback) {
@@ -70,7 +76,6 @@ function handleError(res, error, fallback) {
   return res.status(500).json({
     ok: false,
     msg: fallback,
-    detail: error.message,
   });
 }
 
@@ -369,5 +374,55 @@ export async function getMiPedido(req, res) {
     return res.json({ ok: true, data });
   } catch (error) {
     return handleError(res, error, "Error obteniendo el pedido.");
+  }
+}
+
+export async function postMiTransferencia(req, res) {
+  try {
+    const data = await avisarMiTransferencia(
+      req.db,
+      req.user.id,
+      req.params.pedidoId,
+      req.body.referencia,
+    );
+    return res.json({ ok: true, msg: "Gracias. Revisaremos tu transferencia.", data });
+  } catch (error) {
+    return handleError(res, error, "Error registrando tu transferencia.");
+  }
+}
+
+// Responde 400 y no 401 si la contraseña no coincide: la sesión es válida.
+export async function postMiContrasena(req, res) {
+  const { actual, nueva } = req.body;
+
+  if (!passwordRegex.test(nueva)) {
+    return res.status(400).json({
+      ok: false,
+      msg: "La nueva contraseña debe tener al menos 8 caracteres, una mayúscula, una minúscula, un número y un carácter especial.",
+    });
+  }
+  if (actual === nueva) {
+    return res.status(400).json({ ok: false, msg: "La nueva contraseña debe ser distinta a la actual." });
+  }
+
+  try {
+    const usuario = await obtenerMisCredenciales(req.db, req.user.id);
+    const intento = await reservarIntento(req.db, "login_fallido", {
+      correo: usuario.email,
+      ip: req.ip,
+      usuarioId: usuario.id,
+    });
+    if (!intento) {
+      return res.status(429).json({ ok: false, msg: "Demasiados intentos. Espera unos minutos." });
+    }
+    if (!(await bcrypt.compare(actual, usuario.password_hash))) {
+      return res.status(400).json({ ok: false, msg: "La contraseña actual no es correcta." });
+    }
+
+    await descartarIntento(req.db, intento);
+    await cambiarMiContrasena(req.db, usuario.id, nueva);
+    return res.json({ ok: true, msg: "Contraseña actualizada. Inicia sesión de nuevo." });
+  } catch (error) {
+    return handleError(res, error, "Error cambiando la contraseña.");
   }
 }

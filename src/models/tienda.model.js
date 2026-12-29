@@ -250,6 +250,7 @@ export async function createDireccionTienda(db, usuarioId, payload = {}) {
     const ciudad = normalizeText(payload.ciudad, { required: true, field: "Ciudad" });
     const estado = normalizeText(payload.estado, { required: true, field: "Estado" });
     const codigoPostal = normalizeText(payload.codigo_postal, { required: true, field: "Código postal" });
+    if (!/^\d{5}$/.test(codigoPostal)) throw validationError("El código postal debe tener 5 números.");
     const principalRequested = Boolean(payload.es_principal);
     const ubicacion = normalizarUbicacion(payload.latitud, payload.longitud);
 
@@ -729,55 +730,5 @@ export async function getPedidoWebCliente(db, usuarioId, pedidoId) {
     const detail = await getPedidoDetalleByCliente(client, pedidoId, customer.id);
     if (!detail) throw validationError("Pedido no encontrado.", "NOT_FOUND");
     return detail;
-  });
-}
-
-export async function cancelPedidoWebCliente(db, usuarioId, pedidoId, motivo) {
-  return withTransaction(db, async (client) => {
-    const customer = await ensureClienteForUser(client, usuarioId);
-    const { rows: orderRows } = await client.query(
-      `
-        SELECT id, estado
-        FROM ventas.pedidos
-        WHERE id = $1::uuid AND cliente_id = $2::uuid AND tipo = 'WEB'
-        FOR UPDATE
-      `,
-      [pedidoId, customer.id],
-    );
-    const order = orderRows[0];
-    if (!order) throw validationError("Pedido no encontrado.", "NOT_FOUND");
-    if (order.estado !== "PENDIENTE") {
-      throw validationError("Solo se pueden cancelar pedidos pendientes.", "CONFLICT");
-    }
-
-    const { rows: details } = await client.query(
-      `SELECT variante_id, cantidad FROM ventas.detalles_pedido WHERE pedido_id = $1::uuid`,
-      [pedidoId],
-    );
-    for (const detail of details) {
-      await client.query(
-        `
-          UPDATE inventario.variantes_producto
-          SET stock_apartado = GREATEST(stock_apartado - $2, 0)
-          WHERE id = $1::uuid
-        `,
-        [detail.variante_id, detail.cantidad],
-      );
-    }
-
-    await client.query(
-      `
-        UPDATE ventas.pedidos
-        SET estado = 'CANCELADO', motivo_cancelacion = $2, fecha_cancelacion = now()
-        WHERE id = $1::uuid
-      `,
-      [pedidoId, normalizeText(motivo, { required: true, field: "Motivo" })],
-    );
-    await client.query(
-      `UPDATE ventas.pagos SET estado = 'CANCELADO' WHERE pedido_id = $1::uuid AND estado = 'PENDIENTE'`,
-      [pedidoId],
-    );
-
-    return getPedidoDetalleByCliente(client, pedidoId, customer.id);
   });
 }

@@ -50,6 +50,8 @@ export async function getProductos(req, res) {
       q,
       categoriaId: Number.isFinite(categoriaId) ? categoriaId : null,
       destacado,
+      tallaId: toIntOrNull(req.query.tallaId),
+      colorId: toIntOrNull(req.query.colorId),
     });
 
     return res.json({ ok: true, data });

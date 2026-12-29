@@ -21,10 +21,8 @@ const RUTAS = [
   ["POST", "/configuracion/admin/zonas-entrega", "configuracion.ajustes.manage"],
   ["PUT", `/configuracion/admin/zonas-entrega/${ID}`, "configuracion.ajustes.manage"],
   ["DELETE", `/configuracion/admin/zonas-entrega/${ID}`, "configuracion.ajustes.manage"],
-  ["GET", "/cupones", "marketing.cupones.read"],
-  ["POST", "/cupones", "marketing.cupones.create"],
-  ["PATCH", `/cupones/${ID}`, "marketing.cupones.update"],
-  ["PATCH", `/cupones/${ID}/status`, "marketing.cupones.deactivate"],
+  ["GET", "/marketing/admin/cupones", "marketing.cupones.view"],
+  ["POST", "/marketing/admin/cupones", "marketing.cupones.manage"],
 ];
 
 describe("rutas protegidas por permiso", { skip: motivoParaOmitir() }, () => {

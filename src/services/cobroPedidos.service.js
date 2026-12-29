@@ -5,6 +5,7 @@
 import { confirmarPedidoWeb } from "../models/checkout.model.js";
 import { getHorasReservaWeb } from "./configuracion.service.js";
 import { enviarAlertaCobro } from "./correoAcceso.service.js";
+import { programarCorreoPedido } from "./correoPedidos.service.js";
 import { cancelarOrden, consultarOrden, crearOrden } from "./mercadoPago.service.js";
 
 const METODO = "MERCADO_PAGO";
@@ -78,7 +79,9 @@ async function aplicarOrden(db, cobro, orden) {
     return false;
   }
 
-  await confirmarPedidoWeb(db, cobro.id, null, { referencia_externa: orden.id });
+  const confirmado = await confirmarPedidoWeb(db, cobro.id, null, { referencia_externa: orden.id });
+  // El aviso de Mercado Pago y el regreso de la clienta pueden llegar a la vez.
+  if (!confirmado.replayed) programarCorreoPedido(db, cobro.id, "PAGADO");
   return true;
 }
 

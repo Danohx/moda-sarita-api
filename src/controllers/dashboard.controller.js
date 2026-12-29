@@ -1,4 +1,5 @@
-import { getDashboardData } from "../models/dashboard.model.js";
+import { getDashboardData, resolverAcceso } from "../models/dashboard.model.js";
+import { fechaValida, hoyMexico, sumarDias } from "../services/periodo.service.js";
 
 const VALID_RANGES = new Set(["today", "7d", "30d", "month", "custom"]);
 
@@ -12,101 +13,31 @@ function toSafeLimit(value, fallback, max) {
   return n;
 }
 
-function isValidDateString(value) {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
-}
-
-function dateToYmd(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function addDays(date, days) {
-  const copy = new Date(date);
-  copy.setDate(copy.getDate() + days);
-  return copy;
-}
-
-function startOfDay(date) {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
-}
-
-function parseYmd(value) {
-  if (!isValidDateString(value)) return null;
-
-  const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(year, month - 1, day);
-
-  if (
-    date.getFullYear() !== year ||
-    date.getMonth() !== month - 1 ||
-    date.getDate() !== day
-  ) {
-    return null;
-  }
-
-  return date;
-}
-
+// Ambas fechas están incluidas en el periodo.
 function resolveDateRange(query = {}) {
-  const requestedRange = String(query.range || "7d");
-  const range = VALID_RANGES.has(requestedRange) ? requestedRange : "7d";
+  const hoy = hoyMexico();
+  const range = VALID_RANGES.has(query.range) ? query.range : "7d";
 
-  const today = startOfDay(new Date());
+  if (range === "today") return { range, fromDate: hoy, toDate: hoy };
+  if (range === "30d")
+    return { range, fromDate: sumarDias(hoy, -29), toDate: hoy };
+  if (range === "month")
+    return { range, fromDate: `${hoy.slice(0, 8)}01`, toDate: hoy };
 
-  if (range === "today") {
-    return {
-      range,
-      fromDate: dateToYmd(today),
-      toDate: dateToYmd(addDays(today, 1)),
-    };
+  if (range === "custom") {
+    const fromDate = fechaValida(query.from);
+    const toDate = fechaValida(query.to);
+    // Se limita a un año: la gráfica es diaria.
+    if (
+      fromDate &&
+      toDate &&
+      fromDate <= toDate &&
+      sumarDias(fromDate, 366) >= toDate
+    )
+      return { range, fromDate, toDate };
   }
 
-  if (range === "7d") {
-    return {
-      range,
-      fromDate: dateToYmd(addDays(today, -6)),
-      toDate: dateToYmd(addDays(today, 1)),
-    };
-  }
-
-  if (range === "30d") {
-    return {
-      range,
-      fromDate: dateToYmd(addDays(today, -29)),
-      toDate: dateToYmd(addDays(today, 1)),
-    };
-  }
-
-  if (range === "month") {
-    const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-    const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1);
-
-    return {
-      range,
-      fromDate: dateToYmd(firstDay),
-      toDate: dateToYmd(nextMonth),
-    };
-  }
-
-  const from = parseYmd(query.from);
-  const to = parseYmd(query.to);
-
-  if (!from || !to || from > to) {
-    return {
-      range: "7d",
-      fromDate: dateToYmd(addDays(today, -6)),
-      toDate: dateToYmd(addDays(today, 1)),
-    };
-  }
-
-  return {
-    range,
-    fromDate: dateToYmd(from),
-    toDate: dateToYmd(addDays(to, 1)),
-  };
+  return { range: "7d", fromDate: sumarDias(hoy, -6), toDate: hoy };
 }
 
 export async function getDashboard(req, res) {
@@ -130,6 +61,7 @@ export async function getDashboard(req, res) {
     );
 
     const data = await getDashboardData(req.db, {
+      acceso: resolverAcceso(req.user),
       range,
       fromDate,
       toDate,
@@ -149,7 +81,6 @@ export async function getDashboard(req, res) {
     return res.status(500).json({
       ok: false,
       msg: "Error cargando dashboard",
-      detail: err.message,
     });
   }
 }

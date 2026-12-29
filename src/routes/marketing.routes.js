@@ -4,7 +4,18 @@ import { Router } from "express";
 import { body, param, query, validationResult } from "express-validator";
 
 import { useInternalDb } from "../middleware/dbContext.js";
-import { requireAuth, requirePermission } from "../middleware/seguridad.js";
+import { requireAnyPermission, requireAuth, requirePermission } from "../middleware/seguridad.js";
+
+import {
+  getCampanas,
+  patchCampana,
+  postAudiencia,
+  postCampana,
+  postCancelar,
+  postContinuar,
+  postEnviar,
+  postProgramar,
+} from "../controllers/campanas.controller.js";
 
 import {
   getCuponAdminById,
@@ -65,7 +76,7 @@ router.get(
 router.get(
   "/admin/suscripciones/:id",
   requirePermission("marketing.suscripciones.view"),
-  param("id").isUUID(),
+  param("id").isInt({ min: 1, max: 2147483647 }),
   validar,
   getSuscripcionAdminById,
 );
@@ -90,7 +101,7 @@ router.post(
 router.patch(
   "/admin/suscripciones/:id",
   requirePermission("marketing.suscripciones.manage"),
-  param("id").isUUID(),
+  param("id").isInt({ min: 1, max: 2147483647 }),
   body("nombre").optional({ nullable: true }).isString().isLength({ max: 180 }),
   body("telefono")
     .optional({ nullable: true })
@@ -105,7 +116,7 @@ router.patch(
 router.patch(
   "/admin/suscripciones/:id/status",
   requirePermission("marketing.suscripciones.manage"),
-  param("id").isUUID(),
+  param("id").isInt({ min: 1, max: 2147483647 }),
   body("estado").isIn(["ACTIVO", "BAJA", "BLOQUEADO"]),
   body("motivo_baja").optional({ nullable: true }).isString(),
   validar,
@@ -218,7 +229,7 @@ router.post(
   requirePermission("marketing.segmentos.manage"),
   body("nombre").isString().isLength({ min: 3, max: 120 }),
   body("descripcion").optional({ nullable: true }).isString(),
-  body("criterios").optional().isObject(),
+  body("criterios").isObject(),
   body("activo").optional().isBoolean(),
   validar,
   postSegmentoAdmin,
@@ -305,6 +316,43 @@ router.post(
   body("email_destino").isEmail(),
   validar,
   postPlantillaEmailTestSendAdmin,
+);
+
+// ============================================================
+// CAMPAÑAS
+// ============================================================
+
+const VER = requirePermission("marketing.campanas.view");
+const EDITAR = requirePermission("marketing.campanas.manage");
+const ENVIAR = requirePermission("marketing.campanas.send");
+const conId = [param("id").isUUID(), validar];
+const datosCampana = [
+  body("nombre").isString().trim().isLength({ min: 3, max: 160 }),
+  body("plantilla_id").isUUID(),
+  body("segmento_id").optional({ nullable: true }).isUUID(),
+  validar,
+];
+
+router.get(
+  "/admin/campanas",
+  VER,
+  query("limit").optional().isInt({ min: 1, max: 100 }),
+  query("offset").optional().isInt({ min: 0 }),
+  validar,
+  getCampanas,
+);
+router.post("/admin/campanas", EDITAR, datosCampana, postCampana);
+router.patch("/admin/campanas/:id", EDITAR, conId, datosCampana, patchCampana);
+router.post("/admin/campanas/:id/enviar", ENVIAR, conId, postEnviar);
+router.post("/admin/campanas/:id/continuar", ENVIAR, conId, postContinuar);
+router.post("/admin/campanas/:id/cancelar", ENVIAR, conId, postCancelar);
+router.post("/admin/campanas/:id/programar", ENVIAR, conId, body("fecha").isDate({ format: "YYYY-MM-DD" }), validar, postProgramar);
+router.post(
+  "/admin/audiencia",
+  requireAnyPermission("marketing.segmentos.view", "marketing.campanas.view"),
+  body("criterios").optional({ nullable: true }).isObject(),
+  validar,
+  postAudiencia,
 );
 
 export default router;

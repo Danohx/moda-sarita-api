@@ -12,6 +12,7 @@ import {
   getPaginaAdminByIdController,
   getPaginaAdminByClaveController,
   postPagina,
+  exigirPublicarSiEstaPublicada,
   patchPagina,
   patchPaginaStatus,
   patchPaginaPublicacion,
@@ -127,6 +128,7 @@ router.patch(
   body("contenido_html").optional().isString(),
   body("contenido_texto").optional({ nullable: true }).isString(),
   validar,
+  exigirPublicarSiEstaPublicada,
   patchPagina,
 );
 
@@ -138,6 +140,7 @@ router.patch(
   param("id").isUUID(),
   body("activo").isBoolean(),
   validar,
+  exigirPublicarSiEstaPublicada,
   patchPaginaStatus,
 );
 
@@ -170,6 +173,7 @@ router.post(
   param("id").isUUID(),
   param("versionId").isUUID(),
   validar,
+  exigirPublicarSiEstaPublicada,
   postRestaurarPaginaVersion,
 );
 

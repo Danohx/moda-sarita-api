@@ -1,10 +1,25 @@
 export async function listProductosPublic(
   db,
-  { q = null, categoriaId = null, destacado = null } = {},
+  { q = null, categoriaId = null, destacado = null, tallaId = null, colorId = null } = {},
 ) {
   const params = [];
   let i = 1;
   const where = ["activo = TRUE"];
+
+  // Talla y color deben coincidir en una misma variante con existencias.
+  if (tallaId !== null || colorId !== null) {
+    params.push(tallaId, colorId);
+    where.push(`EXISTS (
+      SELECT 1
+      FROM inventario.v_variantes_detalle v
+      WHERE v.producto_id = v_productos_resumen.id
+        AND v.variante_activo = TRUE
+        AND v.stock_disponible > 0
+        AND ($${i}::int IS NULL OR v.talla_id = $${i}::int)
+        AND ($${i + 1}::int IS NULL OR v.color_id = $${i + 1}::int)
+    )`);
+    i += 2;
+  }
 
   const term = q ? String(q).trim() : null;
   if (term) {

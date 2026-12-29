@@ -12,17 +12,14 @@ import {
 } from "../models/contacto.model.js";
 
 import { enviarCorreo } from "../config/mailer.config.js";
+import { anotar } from "../utils/bitacora.util.js";
+import { escapeHtml } from "../utils/html.util.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function getIp(req) {
-  const raw =
-    req.headers["cf-connecting-ip"] ||
-    req.headers["x-forwarded-for"] ||
-    req.ip ||
-    "127.0.0.1";
-
-  return String(raw).split(",")[0].trim().replace("::1", "127.0.0.1");
+  // req.ip ya considera el proxy; los encabezados los puede inventar cualquiera.
+  return req.ip || "127.0.0.1";
 }
 
 function getUserAgent(req) {
@@ -43,14 +40,12 @@ function handleContactoError(res, err, fallbackMessage) {
     return res.status(400).json({
       ok: false,
       msg: "Datos inválidos",
-      detail: err.message,
     });
   }
 
   return res.status(500).json({
     ok: false,
     msg: fallbackMessage,
-    detail: err.message,
   });
 }
 
@@ -98,20 +93,14 @@ async function verificarCaptchaContacto({ token, ip }) {
   const provider = process.env.CONTACTO_CAPTCHA_PROVIDER || "DEV";
 
   if (!secret) {
-    if (process.env.NODE_ENV === "production") {
-      return {
-        ok: false,
-        provider,
-        score: null,
-        error: "CAPTCHA no configurado en producción.",
-      };
-    }
-
+    // Sin clave se acepta el mensaje: lo protegen el campo trampa y el límite
+    // de envíos. El panel lo muestra como "No validado".
     return {
-      ok: true,
-      provider: "DEV",
-      score: 100,
-      error: null,
+      ok: false,
+      omitido: true,
+      provider: "NINGUNO",
+      score: null,
+      error: "CAPTCHA sin configurar.",
     };
   }
 
@@ -165,18 +154,18 @@ function buildAdminNotificationHtml(mensaje) {
     <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">
       <h2>Nuevo mensaje de contacto</h2>
 
-      <p><strong>Nombre:</strong> ${mensaje.nombre}</p>
-      <p><strong>Correo:</strong> ${mensaje.email}</p>
+      <p><strong>Nombre:</strong> ${escapeHtml(mensaje.nombre)}</p>
+      <p><strong>Correo:</strong> ${escapeHtml(mensaje.email)}</p>
       ${
         mensaje.telefono
-          ? `<p><strong>Teléfono:</strong> ${mensaje.telefono}</p>`
+          ? `<p><strong>Teléfono:</strong> ${escapeHtml(mensaje.telefono)}</p>`
           : ""
       }
-      <p><strong>Asunto:</strong> ${mensaje.asunto}</p>
+      <p><strong>Asunto:</strong> ${escapeHtml(mensaje.asunto)}</p>
 
       <hr />
 
-      <p style="white-space: pre-line;">${mensaje.mensaje}</p>
+      <p style="white-space: pre-line;">${escapeHtml(mensaje.mensaje)}</p>
 
       <hr />
 
@@ -192,9 +181,9 @@ function buildRespuestaClienteHtml({ nombre, respuesta }) {
     <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">
       <h2>Respuesta de Moda Sarita</h2>
 
-      <p>Hola ${nombre},</p>
+      <p>Hola ${escapeHtml(nombre)},</p>
 
-      <p style="white-space: pre-line;">${respuesta}</p>
+      <p style="white-space: pre-line;">${escapeHtml(respuesta)}</p>
 
       <hr />
 
@@ -242,6 +231,14 @@ export async function postMensajeContactoPublico(req, res) {
       ip,
     });
 
+    // Se rechaza antes de guardar: así la persona corrige y reenvía una sola vez.
+    if (!honeypotDetected && !captcha.ok && !captcha.omitido) {
+      return res.status(400).json({
+        ok: false,
+        msg: "No pudimos comprobar que no eres un robot. Intenta de nuevo.",
+      });
+    }
+
     const estadoInicial = honeypotDetected ? "ARCHIVADO" : "NUEVO";
 
     const mensaje = await crearMensajeContacto(req.db, {
@@ -263,13 +260,6 @@ export async function postMensajeContactoPublico(req, res) {
       return res.status(201).json({
         ok: true,
         msg: "Mensaje recibido correctamente.",
-      });
-    }
-
-    if (!captcha.ok) {
-      return res.status(400).json({
-        ok: false,
-        msg: "No se pudo validar el CAPTCHA.",
       });
     }
 
@@ -449,27 +439,33 @@ export async function postResponderMensajeContacto(req, res) {
       });
     }
 
+    // Primero el correo: el mensaje no queda "Respondido" si nadie lo recibió.
+    const enviado = await enviarCorreo(
+      mensajeActual.email,
+      `Respuesta a tu mensaje: ${mensajeActual.asunto}`,
+      buildRespuestaClienteHtml({
+        nombre: mensajeActual.nombre,
+        respuesta: respuestaAdmin,
+      }),
+    );
+
+    if (!enviado) {
+      return res.status(502).json({
+        ok: false,
+        msg: "No se pudo enviar el correo. La respuesta no se guardó; intenta de nuevo.",
+      });
+    }
+
     const data = await responderMensajeContacto(req.db, id, {
       respuestaAdmin,
       usuarioId: req.user?.id ?? null,
     });
 
-    try {
-      await enviarCorreo(
-        mensajeActual.email,
-        `Respuesta a tu mensaje: ${mensajeActual.asunto}`,
-        buildRespuestaClienteHtml({
-          nombre: mensajeActual.nombre,
-          respuesta: respuestaAdmin,
-        }),
-      );
-    } catch (emailError) {
-      console.error("Error enviando respuesta al cliente:", emailError);
-    }
+    await anotar(req, "contenido.contacto", "reply", `Se respondió el mensaje de ${mensajeActual.nombre}.`, { id });
 
     return res.json({
       ok: true,
-      msg: "Respuesta registrada correctamente",
+      msg: "Respuesta enviada correctamente",
       data,
     });
   } catch (err) {

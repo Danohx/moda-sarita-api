@@ -23,6 +23,9 @@ import {
 } from "../models/marketing.model.js";
 
 import { enviarCorreo } from "../config/mailer.config.js";
+import { correoMarketing } from "../services/correoMarketing.service.js";
+import { anotar } from "../utils/bitacora.util.js";
+import { escapeHtml } from "../utils/html.util.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -40,7 +43,6 @@ function handleMarketingError(res, err, fallbackMessage) {
     return res.status(409).json({
       ok: false,
       msg: "Ya existe un registro con esos datos.",
-      detail: err.detail,
     });
   }
 
@@ -48,14 +50,12 @@ function handleMarketingError(res, err, fallbackMessage) {
     return res.status(400).json({
       ok: false,
       msg: "Datos inválidos.",
-      detail: err.message,
     });
   }
 
   return res.status(500).json({
     ok: false,
     msg: fallbackMessage,
-    detail: err.message,
   });
 }
 
@@ -259,6 +259,8 @@ export async function postCuponAdmin(req, res) {
       metadata: req.body?.metadata || {},
     });
 
+    await anotar(req, "marketing.cupones", "create", `Se creó el cupón ${data.codigo}.`, { nuevo: data });
+
     return res.status(201).json({
       ok: true,
       msg: "Cupón creado correctamente",
@@ -296,6 +298,8 @@ export async function patchCuponAdmin(req, res) {
       });
     }
 
+    await anotar(req, "marketing.cupones", "update", `Se editó el cupón ${data.codigo}.`, { nuevo: data });
+
     return res.json({
       ok: true,
       msg: "Cupón actualizado correctamente",
@@ -319,6 +323,8 @@ export async function patchCuponStatusAdmin(req, res) {
         msg: "Cupón no encontrado",
       });
     }
+
+    await anotar(req, "marketing.cupones", "update", `Se ${data.activo ? "activó" : "desactivó"} el cupón ${data.codigo}.`);
 
     return res.json({
       ok: true,
@@ -546,11 +552,15 @@ export async function postPlantillaEmailTestSendAdmin(req, res) {
     let envio;
 
     try {
-      await enviarCorreo(
+      const enviado = await enviarCorreo(
         emailDestino,
-        plantilla.asunto,
-        plantilla.cuerpo_html || plantilla.cuerpo_texto || "",
+        `[Prueba] ${plantilla.asunto}`,
+        correoMarketing({
+          cuerpoHtml: plantilla.cuerpo_html || escapeHtml(plantilla.cuerpo_texto),
+          preheader: plantilla.preheader,
+        }),
       );
+      if (!enviado) throw new Error("El proveedor de correo rechazó el envío.");
 
       envio = await registrarEnvioPruebaEmail(req.db, {
         plantillaId: plantilla.id,

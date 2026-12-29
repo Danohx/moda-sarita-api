@@ -1,4 +1,5 @@
 import { mercadoPagoDisponible } from "../services/mercadoPago.service.js";
+import { METODOS_SIN_COBRO_WEB } from "../services/configuracion.service.js";
 function normalizeModulo(modulo) {
   if (!modulo) return null;
   return String(modulo).trim().toUpperCase();
@@ -203,10 +204,13 @@ export async function listMetodosPagoWeb(db) {
     FROM configuracion.v_metodos_pago_web_activos;
   `);
 
-  // La referencia de Mercado Pago la pone la API, no la clienta.
+  // La referencia de Mercado Pago y de la transferencia la pone la API, no la clienta.
   return rows
+    .filter((m) => !METODOS_SIN_COBRO_WEB.includes(m.codigo))
     .filter((m) => m.codigo !== "MERCADO_PAGO" || mercadoPagoDisponible())
-    .map((m) => (m.codigo === "MERCADO_PAGO" ? { ...m, requiere_referencia: false } : m));
+    .map((m) =>
+      ["MERCADO_PAGO", "TRANSFERENCIA"].includes(m.codigo) ? { ...m, requiere_referencia: false } : m,
+    );
 }
 
 export async function updateMetodoPago(db, codigo, payload, usuarioId = null) {

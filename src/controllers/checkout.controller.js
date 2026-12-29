@@ -6,6 +6,7 @@ import {
   obtenerOpcionesCreditoWeb,
 } from "../models/checkout.model.js";
 import { cerrarCobro, exigirCobro } from "../services/cobroPedidos.service.js";
+import { programarCorreoPedido } from "../services/correoPedidos.service.js";
 
 function handleCheckoutError(res, error, fallbackMessage) {
   console.error(fallbackMessage, error);
@@ -35,7 +36,6 @@ function handleCheckoutError(res, error, fallbackMessage) {
   return res.status(500).json({
     ok: false,
     msg: fallbackMessage,
-    detail: error.message,
   });
 }
 
@@ -47,6 +47,8 @@ export async function postPedidoWeb(req, res) {
       ...(req.body || {}),
       idempotency_key: idempotencyKey,
     });
+
+    if (!data.replayed) programarCorreoPedido(req.db, data.pedido_id, "RECIBIDO");
 
     return res.status(data.replayed ? 200 : 201).json({
       ok: true,
@@ -74,6 +76,8 @@ export async function postConfirmarPedidoWeb(req, res) {
       req.body || {},
     );
 
+    if (!data.replayed) programarCorreoPedido(req.db, data.pedido_id, "PAGADO");
+
     return res.json({
       ok: true,
       msg: data.credito_id
@@ -99,6 +103,8 @@ export async function postCancelarPedidoWeb(req, res) {
       req.user.id,
       req.body || {},
     );
+
+    if (!data.replayed) programarCorreoPedido(req.db, data.pedido_id, "CANCELADO");
 
     return res.json({
       ok: true,
