@@ -4,7 +4,7 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { body, param, query, validationResult } from "express-validator";
 
-import { useInternalDb, usePublicDb } from "../middleware/dbContext.js";
+import { useInternalDb } from "../middleware/dbContext.js";
 import { requireAuth, requirePermission } from "../middleware/seguridad.js";
 
 import {
@@ -51,12 +51,13 @@ const contactoPublicLimiter = rateLimit({
 router.post(
   "/public/mensajes",
   contactoPublicLimiter,
-  usePublicDb,
+  // El rol de la tienda pública no puede leer mensajes, ni siquiera el propio.
+  useInternalDb,
   body("nombre").isString().isLength({ min: 2, max: 160 }),
   body("email").isEmail().isLength({ max: 180 }),
   body("telefono").optional({ nullable: true }).isString().isLength({ max: 30 }),
   body("asunto").isString().isLength({ min: 3, max: 180 }),
-  body("mensaje").isString().isLength({ min: 10 }),
+  body("mensaje").isString().isLength({ min: 10, max: 5000 }),
   body("captchaToken").optional({ nullable: true }).isString(),
   body("website").optional({ nullable: true }).isString(),
   body("empresa").optional({ nullable: true }).isString(),

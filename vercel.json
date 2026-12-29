@@ -18,6 +18,14 @@
     {
       "path": "/api/cron/avisos/vencimientos",
       "schedule": "0 16 * * *"
+    },
+    {
+      "path": "/api/cron/marketing/campanas",
+      "schedule": "30 16 * * *"
+    },
+    {
+      "path": "/api/cron/marketing/campanas",
+      "schedule": "30 3 * * *"
     }
   ]
 }

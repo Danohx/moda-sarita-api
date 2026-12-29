@@ -20,6 +20,7 @@ import {
   setFaqPublicacion,
   reorderFaqs,
 } from "../models/contenido.model.js";
+import { anotar } from "../utils/bitacora.util.js";
 
 function handleContenidoError(res, err, fallbackMessage) {
   console.error(fallbackMessage, err);
@@ -42,7 +43,6 @@ function handleContenidoError(res, err, fallbackMessage) {
     return res.status(409).json({
       ok: false,
       msg: "Registro duplicado",
-      detail: err.detail,
     });
   }
 
@@ -50,14 +50,12 @@ function handleContenidoError(res, err, fallbackMessage) {
     return res.status(400).json({
       ok: false,
       msg: "Datos inválidos",
-      detail: err.message,
     });
   }
 
   return res.status(500).json({
     ok: false,
     msg: fallbackMessage,
-    detail: err.message,
   });
 }
 
@@ -218,6 +216,8 @@ export async function patchPagina(req, res) {
       });
     }
 
+    await anotar(req, "contenido.paginas", "update", `Se editó la página «${data.titulo}».`, { id });
+
     return res.json({
       ok: true,
       msg: "Página actualizada correctamente",
@@ -225,6 +225,18 @@ export async function patchPagina(req, res) {
     });
   } catch (err) {
     return handleContenidoError(res, err, "Error actualizando página");
+  }
+}
+
+/** Cambiar una página publicada cambia la tienda: requiere el permiso de publicar. */
+export async function exigirPublicarSiEstaPublicada(req, res, next) {
+  if (req.user.permisos.includes("contenido.paginas.publish")) return next();
+  try {
+    const pagina = await getPaginaAdminById(req.db, req.params.id);
+    if (!pagina?.publicado) return next();
+    return res.status(403).json({ ok: false, msg: "Esta página está publicada: necesitas permiso para publicar." });
+  } catch (err) {
+    return handleContenidoError(res, err, "Error comprobando la página");
   }
 }
 
@@ -288,6 +300,8 @@ export async function patchPaginaPublicacion(req, res) {
       });
     }
 
+    await anotar(req, "contenido.paginas", "publish", `Se ${publicado ? "publicó" : "despublicó"} la página «${data.titulo}».`, { id });
+
     return res.json({
       ok: true,
       msg: publicado
@@ -336,6 +350,8 @@ export async function postRestaurarPaginaVersion(req, res) {
         msg: "Página no encontrada",
       });
     }
+
+    await anotar(req, "contenido.paginas", "restore", `Se restauró una versión de «${data.titulo}».`, { id: paginaId, versionId });
 
     return res.json({
       ok: true,
@@ -577,6 +593,8 @@ export async function patchFaqPublicacion(req, res) {
         msg: "Pregunta no encontrada",
       });
     }
+
+    await anotar(req, "contenido.faq", "publish", `Se ${publicado ? "publicó" : "despublicó"} la pregunta «${data.pregunta}».`, { id });
 
     return res.json({
       ok: true,

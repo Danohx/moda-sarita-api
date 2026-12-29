@@ -266,7 +266,8 @@ export async function updatePagina(db, id, payload = {}) {
 
   values.unshift(id);
 
-  const { rows } = await db.query(
+  return withTransaction(db, async (client) => {
+    const { rows } = await client.query(
     `
       UPDATE contenido.paginas
       SET ${sets.join(", ")}
@@ -291,7 +292,34 @@ export async function updatePagina(db, id, payload = {}) {
     values,
   );
 
-  return rows[0] || null;
+    const pagina = rows[0];
+    if (pagina?.publicado && !pagina.contenido_html.replace(/<[^>]*>|&nbsp;/g, "").trim()) {
+      const err = new Error("Una página publicada no puede quedar sin contenido.");
+      err.code = "VALIDATION";
+      throw err;
+    }
+    // Editar una página publicada la cambia en la tienda: queda como versión.
+    if (!pagina?.publicado) return pagina || null;
+
+    const { rows: version } = await client.query(
+      `
+        INSERT INTO contenido.paginas_versiones (
+          pagina_id, numero_version, titulo, resumen, contenido_html,
+          contenido_texto, activo, publicado, accion, creado_por
+        )
+        SELECT p.id, COALESCE((SELECT MAX(numero_version) FROM contenido.paginas_versiones WHERE pagina_id = p.id), 0) + 1,
+          p.titulo, p.resumen, p.contenido_html, p.contenido_texto, p.activo, true, 'PUBLICACION', $2
+        FROM contenido.paginas p WHERE p.id = $1::uuid
+        RETURNING numero_version
+      `,
+      [id, payload.usuarioId ?? null],
+    );
+    const { rows: final } = await client.query(
+      "UPDATE contenido.paginas SET version_actual = $2, publicado_en = now() WHERE id = $1::uuid RETURNING version_actual, publicado_en, updated_at",
+      [id, version[0].numero_version],
+    );
+    return { ...pagina, ...final[0] };
+  });
 }
 
 export async function setPaginaStatus(
@@ -511,6 +539,24 @@ export async function restaurarVersionPagina(
       err.code = "NOT_FOUND";
       throw err;
     }
+
+    // El texto actual puede ser un borrador que no está en ninguna versión.
+    await client.query(
+      `
+        INSERT INTO contenido.paginas_versiones (
+          pagina_id, numero_version, titulo, resumen, contenido_html,
+          contenido_texto, activo, publicado, accion, creado_por
+        )
+        SELECT p.id, COALESCE((SELECT MAX(numero_version) FROM contenido.paginas_versiones WHERE pagina_id = p.id), 0) + 1,
+          p.titulo, p.resumen, p.contenido_html, p.contenido_texto, p.activo, p.publicado, 'BORRADOR', $2
+        FROM contenido.paginas p
+        WHERE p.id = $1::uuid AND p.contenido_html <> '' AND NOT EXISTS (
+          SELECT 1 FROM contenido.paginas_versiones v
+          WHERE v.pagina_id = p.id AND v.contenido_html = p.contenido_html
+            AND v.titulo = p.titulo AND v.resumen IS NOT DISTINCT FROM p.resumen)
+      `,
+      [paginaId, usuarioId],
+    );
 
     const { rows: maxRows } = await client.query(
       `
